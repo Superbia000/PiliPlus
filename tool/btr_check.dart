@@ -55,6 +55,7 @@ class Origin {
   final badHeaders = <String>[];
   bool corruptNext = false;
   int? failAfter;
+  int temporaryFailures = 0;
   ({String path, String node, int start, int end})? corrupted;
   int active = 0;
   int peak = 0;
@@ -99,6 +100,7 @@ class Origin {
     }
 
     if (failAfter != null && start >= failAfter!) {
+      if (temporaryFailures > 0 && --temporaryFailures == 0) failAfter = null;
       response.statusCode = 503;
       await response.close();
       return;
@@ -237,6 +239,25 @@ Future<void> verify(Origin origin, HttpClient client) async {
     videoOnly.close();
   }
   print('PASS 預設關閉、網域限制與音訊開關');
+
+  final parallel = await open(const BtrConfig(enabled: true, connections: 12));
+  if (parallel == null) throw StateError('無法開啟預讀');
+  try {
+    final before = origin.requests.length;
+    final replies = await Future.wait([
+      request(client, parallel.video, method: 'HEAD'),
+      request(client, parallel.video, range: 'bytes=0-'),
+    ]);
+    check(replies.first.contentLength == size, '並行查詢長度錯誤');
+    expectBytes(replies.last, origin.media[videoPath]!, 0, size - 1, '跨窗預讀');
+    final probes = origin.requests.skip(before).where((r) => r.end == 0);
+    check(probes.length <= 8, '同時讀取時重複探測大小');
+    print('PASS 同時查詢與跨窗預讀，逐位元組一致');
+  } finally {
+    parallel.close();
+    origin.peak = 0;
+    origin.requests.clear();
+  }
 
   final session = await open(config);
   if (session == null) throw StateError('未建立加速工作階段');
@@ -378,6 +399,26 @@ Future<void> verify(Origin origin, HttpClient client) async {
     check(origin.badHeaders.isEmpty, '請求標頭錯誤：${origin.badHeaders}');
     print('PASS 節點實測與媒體請求標頭');
 
+    // A single missing piece outlasts the old three attempts. The receiver
+    // must get a contiguous response, without re-fetching its cached prefix.
+    const offset = firstEnd + 1;
+    final beforeRepair = origin.requests.length;
+    origin.failAfter = offset;
+    origin.temporaryFailures = 3;
+    expectBytes(
+      await request(client, video, range: 'bytes=0-${offset + 65535}'),
+      videoBytes,
+      0,
+      offset + 65535,
+      '暫時斷線後補回缺口',
+    );
+    check(
+      origin.requests.skip(beforeRepair).every((r) => r.start >= offset),
+      '重連時重複下載已驗證的內容',
+    );
+    check(origin.temporaryFailures == 0, '未觸發三次中斷');
+    print('PASS 暫時斷線三次後接續，原有資料未重抓');
+
     final disconnected = Completer<void>();
     session.onInterrupted = disconnected.complete;
     origin.failAfter = firstEnd + 1;
@@ -386,7 +427,7 @@ Future<void> verify(Origin origin, HttpClient client) async {
     } on IOException {
       // The receiver must reopen the original stream after a truncated 206.
     }
-    await disconnected.future.timeout(const Duration(seconds: 3));
+    await disconnected.future.timeout(const Duration(seconds: 5));
     final direct = await client.getUrl(Uri.parse(video));
     direct.followRedirects = false;
     final redirect = await direct.close();
@@ -397,6 +438,14 @@ Future<void> verify(Origin origin, HttpClient client) async {
     );
     await redirect.drain<void>();
     origin.failAfter = null;
+    session.reconnect();
+    expectBytes(
+      await request(client, video, range: 'bytes=0-900000'),
+      videoBytes,
+      0,
+      900000,
+      '重連後恢復原有進度',
+    );
     print('PASS 恢復播放中止比較、片段中斷後退回原站');
 
     session.close();

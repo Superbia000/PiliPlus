@@ -121,6 +121,16 @@ class BtrSession {
     _pool.startup();
   }
 
+  void reconnect() {
+    for (final track in [_video, ?_audio]) {
+      track.failures = 0;
+      for (final reader in track.readers.toList()) {
+        reader.stop();
+      }
+    }
+    seek();
+  }
+
   void close() {
     if (_closed) return;
     _closed = true;
@@ -132,8 +142,13 @@ class BtrSession {
     _sample = null;
   }
 
-  Future<Uint8List> _read(_Track track, int start, int end, _Job job) async {
-    final startup = track.next != start;
+  Future<Uint8List> _read(
+    _Track track,
+    int start,
+    int end,
+    _Job job,
+    bool startup,
+  ) async {
     // mpv reopens overlapping, open-ended ranges while probing the index.
     // A new offset can reuse a subrange of any verified window on this track.
     final key = (track.audio, start, end);
@@ -144,12 +159,10 @@ class BtrSession {
       final saved = _cache.remove(hit)!;
       _cache[hit] = saved;
       cacheHits++;
-      track.next = min(hit.$3, end) + 1;
-      return Uint8List.sublistView(saved, start - hit.$2, track.next - hit.$2);
+      return Uint8List.sublistView(saved, start - hit.$2, end + 1 - hit.$2);
     }
     final data = await _pool.block(track, start, end, job, startup: startup);
     job.check();
-    track.next = end + 1;
     if (data.length >= 32 * _kib) {
       _cached -= _cache.remove(key)?.length ?? 0;
       _cache[key] = data;
@@ -192,7 +205,6 @@ class BtrSession {
             reader.stop();
           }
           track.seeking = false;
-          track.next = -1;
         }
         track.readers.add(job);
       }
@@ -204,7 +216,8 @@ class BtrSession {
       final match = range == null
           ? null
           : RegExp(r'^bytes=(\d*)-(\d*)$').firstMatch(range);
-      final size = await _pool.size(track, job);
+      final size = await _pool.size(track);
+      job.check();
       int start = 0;
       int end = size - 1;
       if (range != null) {
@@ -222,18 +235,32 @@ class BtrSession {
           return;
         }
       }
-      // mpv often requests the entire remaining file. Bound memory and flush
-      // each verified window before downloading the next one.
+      // Bound read-ahead to one extra video window. Keep responses ordered
+      // even if the second window arrives first, and cancel both on seek.
       final head = request.method == 'HEAD';
       var cursor = start;
       var first = true;
+      var next = start;
+      final pending = Queue<Future<Uint8List>>();
       do {
-        var last = min(end, cursor + (first ? 512 * _kib : _window) - 1);
-        for (final key in _cache.keys) {
-          if (key.$1 == track.audio && key.$2 > cursor)
-            last = min(last, key.$2 - 1);
+        final depth = first || track.audio || _pool.limit < 8 ? 1 : 2;
+        while (!head && pending.length < depth && next <= end) {
+          final window = first
+              ? 256 * _kib
+              : (track.audio ? 512 * _kib : _window);
+          var last = min(end, next + window - 1);
+          for (final key in _cache.keys) {
+            if (key.$1 != track.audio || key.$3 < next) continue;
+            last = min(last, key.$2 > next ? key.$2 - 1 : key.$3);
+          }
+          final read = _read(track, next, last, job, first);
+          // A seek or an earlier failure can abandon this queued Future.
+          // Awaiting it below still propagates errors for the active reader.
+          read.ignore();
+          pending.add(read);
+          next = last + 1;
         }
-        final bytes = head ? null : await _read(track, cursor, last, job);
+        final bytes = head ? null : await pending.removeFirst();
         job.check();
         if (first) {
           response.headers
@@ -274,13 +301,11 @@ class BtrSession {
     } on Exception {
       if (!job.stopped && track != null && !_closed) {
         track.failures++;
-        track.next = -1;
         _fallbacks++;
         if (!sent) {
           await response.redirect(Uri.parse(track.original), status: 307);
         } else {
-          // A 206 already has headers. Reopen the original URLs at the
-          // current position instead of retrying the same truncated stream.
+          // A 206 already has headers. Reopen at the current playback time.
           track.failures = 2;
           onInterrupted?.call();
         }

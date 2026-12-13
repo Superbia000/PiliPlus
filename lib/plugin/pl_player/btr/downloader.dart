@@ -3,7 +3,7 @@ part of 'session.dart';
 
 const _kib = 1024;
 const _mib = 1024 * _kib;
-const _window = 4 * _mib;
+const _window = 2 * _mib;
 
 bool _media(Uri url) =>
     url.scheme == 'https' &&
@@ -19,7 +19,8 @@ class _Track {
   final List<Uri> sources;
   final bool audio;
   int? total;
-  int next = -1;
+  Future<int>? probing;
+  String? probeHost;
   int failures = 0;
   final readers = <_Job>{};
   bool seeking = false;
@@ -326,6 +327,11 @@ class _Pool {
         throw const HttpException('Inconsistent media');
       }
       track.total = total;
+      // A one-byte size probe says nothing about sustained throughput.
+      if (length == 1) {
+        track.probeHost = url.host;
+        return bytes;
+      }
       final elapsed = max(1, now - begin);
       final rate = count * 1000 / elapsed;
       node
@@ -438,13 +444,36 @@ class _Pool {
     bool probe = false,
   }) async {
     final bytes = BytesBuilder(copy: false);
-    for (var round = 0; round < 3; round++) {
+    for (var round = 0; round < 5; round++) {
       job.check();
-      final direct = round == 2 || urls.isEmpty || now < restrictedUntil;
+      // Keep completed siblings while a transient outage clears. Re-rank
+      // only the missing piece, without restarting the player's response.
+      if (round >= 2 && onBytes == null && now >= restrictedUntil) {
+        await Future<void>.delayed(Duration(milliseconds: 250 << (round - 2)));
+        job.check();
+        urls = _rank(track, true);
+      }
+      final direct = round == 4 || urls.isEmpty || now < restrictedUntil;
       if (direct && onBytes != null)
         throw const HttpException('Trial unavailable');
+      // Start with stations that have delivered data. Unmeasured stations
+      // are still available for a delayed hedge or a subsequent attempt.
+      final proven = round == 0 && !probe
+          ? urls
+                .where(
+                  (u) =>
+                      (nodes[u.host]?.bytes ?? 0) > 0 ||
+                      (landing && u.host == track.probeHost),
+                )
+                .toList()
+          : const <Uri>[];
       final rotated = direct
-          ? [track.sources.first]
+          ? [Uri.parse(track.original)]
+          : proven.isNotEmpty
+          ? [
+              proven[index % proven.length],
+              ...urls.where((u) => u != proven[index % proven.length]),
+            ]
           : [
               for (int i = 0; i < urls.length; i++)
                 urls[(index + i + round) % urls.length],
@@ -462,7 +491,7 @@ class _Pool {
         bytes.add(chunk);
         if (bytes.length == end - start + 1) return bytes.takeBytes();
       } on Exception {
-        if (round == 2 || now < restrictedUntil) rethrow;
+        if (direct || (onBytes != null && round >= 1)) rethrow;
         job.check();
       }
       retries++;
@@ -470,8 +499,17 @@ class _Pool {
     throw const HttpException('Incomplete range');
   }
 
-  Future<int> size(_Track track, _Job job) async {
-    if (track.total == null) {
+  Future<int> size(_Track track) {
+    if (track.total case final size?) return Future.value(size);
+    return track.probing ??= _probeSize(track);
+  }
+
+  Future<int> _probeSize(_Track track) async {
+    // Concurrent HEAD and GET share one probe. Either reader may close first.
+    final job = _Job();
+    jobs.add(job);
+    final timer = Timer(const Duration(seconds: 12), job.stop);
+    try {
       final urls = _rank(track, true);
       await _piece(
         track,
@@ -483,8 +521,13 @@ class _Pool {
         false,
         probe: true,
       );
+      return track.total!;
+    } finally {
+      timer.cancel();
+      job.stop();
+      jobs.remove(job);
+      track.probing = null;
     }
-    return track.total!;
   }
 
   Future<Uint8List> block(
@@ -521,7 +564,7 @@ class _Pool {
             start + i * length ~/ n,
             start + (i + 1) * length ~/ n - 1,
             job,
-            startup && start > 0,
+            startup,
           ),
       ], eagerError: true);
       job.check();

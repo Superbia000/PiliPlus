@@ -698,6 +698,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   BtrSession? btr;
+  Duration _btrPosition = Duration.zero;
+  bool _btrPlay = false;
   int _sourceGeneration = 0;
   Future<void>? _sourceChange;
 
@@ -989,6 +991,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
       if (session != null) {
         btr = session;
+        _btrPosition = seekTo ?? Duration.zero;
+        _btrPlay = _autoPlay;
         video = session.video;
         audioSource = session.audio ?? audioSource;
         session.playback(bufferedSeconds: 0, playing: false, buffering: true);
@@ -1007,39 +1011,66 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (audioSource != null && audioSource.isNotEmpty) {
       audioFilterExtras(volume, map: extras);
     }
+    video = mediaUrl(video, audioSource);
+    // Local range reads can include a size probe and a 25 s repair window.
+    // Keep this option scoped to this media, never to live or direct playback.
+    final options = btr == null ? extras : {...extras, 'network-timeout': '40'};
     if (btr case final session?) {
+      DateTime? lastRetry;
+      var recovering = false;
       session.onInterrupted = () async {
+        if (recovering) return;
+        recovering = true;
         if (_sourceChange case final pending?) await pending;
-        if (btr != session || generation != _sourceGeneration) return;
-        btr = null;
+        if (btr != session ||
+            generation != _sourceGeneration ||
+            _playerCount == 0)
+          return;
         final current = _videoPlayerController!;
-        final start = current.state.position;
-        final playing = current.state.playing;
-        session.close();
-        SmartDialog.showToast('加速连接中断，已切回原播放来源');
+        final change = Completer<void>();
+        _sourceChange = change.future;
+        final now = DateTime.now();
+        final retry =
+            lastRetry == null ||
+            now.difference(lastRetry!) >= const Duration(minutes: 1);
         try {
+          if (retry) {
+            lastRetry = now;
+            session.reconnect();
+            SmartDialog.showToast('加速连接中断，正在从原进度重连');
+          } else {
+            btr = null;
+            session.close();
+            SmartDialog.showToast('重连失败，正在切回原播放来源');
+          }
           await current.open(
             Media(
-              mediaUrl(dataSource.videoSource, dataSource.audioSource),
-              start: start,
-              extras: extras,
+              retry
+                  ? video
+                  : mediaUrl(dataSource.videoSource, dataSource.audioSource),
+              start: _btrPosition,
+              extras: retry ? options : extras,
             ),
-            play: playing,
+            play: _btrPlay,
           );
         } catch (error) {
-          if (generation == _sourceGeneration) dataStatus.value = DataStatus.error;
+          if (generation == _sourceGeneration)
+            dataStatus.value = DataStatus.error;
           if (kDebugMode) debugPrint('BTR resume failed: ${error.runtimeType}');
+        } finally {
+          recovering = false;
+          if (identical(_sourceChange, change.future)) _sourceChange = null;
+          change.complete();
         }
       };
     }
-    video = mediaUrl(video, audioSource);
 
     assert(!isLive || seekTo == null);
     await player.open(
       Media(
         video,
         start: seekTo,
-        extras: extras.isEmpty ? null : extras,
+        extras: options.isEmpty ? null : options,
       ),
       play: false,
     );
@@ -1174,6 +1205,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
       /// position
       stream.position.listen((Duration position) {
+        if (btr != null && position > Duration.zero) _btrPosition = position;
         final posInSeconds = position.inSeconds;
 
         if (posInSeconds != this.position.value) {
@@ -1221,6 +1253,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           }
         })),
       stream.error.listen((String event) {
+        final session = btr;
+        if (session != null &&
+            (event.contains(session.video) ||
+                (session.audio != null && event.contains(session.audio!))) &&
+            event.toLowerCase().contains('open')) {
+          session.onInterrupted?.call();
+          return;
+        }
         if (dataSource is FileSource &&
             event.startsWith("Failed to open file")) {
           return;
@@ -1238,6 +1278,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             //tcp: ffurl_read returned 0xdfb9b0bb
             //tcp: ffurl_read returned 0xffffff99
             event.startsWith('tcp: ffurl_read returned ')) {
+          final generation = _sourceGeneration;
           EasyThrottle.throttle(
             'controllerStream.error.listen',
             const Duration(milliseconds: 10000),
@@ -1248,7 +1289,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
               // if (kDebugMode) {
               //   debugPrint("_buffered.value: ${_buffered.value}");
               // }
-              if (isBuffering.value && buffered.value == 0) {
+              if (generation == _sourceGeneration &&
+                  btr == null &&
+                  isBuffering.value &&
+                  buffered.value == 0) {
                 SmartDialog.showToast(
                   '视频链接打开失败，重试中',
                   displayTime: const Duration(milliseconds: 500),
@@ -1287,6 +1331,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (_playerCount == 0) return;
 
     _heartDuration = position.inSeconds;
+    if (btr != null) _btrPosition = position;
     btr?.seek();
 
     danmakuController?.clear();
@@ -1322,6 +1367,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// 播放视频
   Future<void> play({bool repeat = false, bool hideControls = true}) async {
     if (_playerCount == 0) return;
+    _btrPlay = true;
     // 播放时自动隐藏控制条
     if (hideControls) controls = false;
     // repeat为true，将从头播放
@@ -1338,6 +1384,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 暂停播放
   Future<void> pause({bool notify = true, bool isInterrupt = false}) async {
+    _btrPlay = false;
     await _videoPlayerController?.pause();
     playerStatus = .paused;
 
