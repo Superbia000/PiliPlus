@@ -271,7 +271,7 @@ Future<void> verify(Origin origin, HttpClient client) async {
     for (
       var i = 0;
       i < 300 &&
-          !origin.requests.any((r) => r.path == audioPath && r.start == 200000);
+          !origin.requests.any((r) => r.path == audioPath && r.start == 118080);
       i++
     ) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
@@ -279,17 +279,44 @@ Future<void> verify(Origin origin, HttpClient client) async {
     for (final path in [videoPath, audioPath]) {
       final url = path == videoPath ? indexed.video : indexed.audio!;
       await request(client, url, method: 'HEAD');
-      final result = await request(client, url, range: 'bytes=200000-270000');
-      expectBytes(result, origin.media[path]!, 200000, 270000, '索引續播');
+      final start = path == videoPath ? 200000 : 132615;
+      final result = await request(client, url, range: 'bytes=$start-240000');
+      expectBytes(result, origin.media[path]!, start, 240000, '索引續播');
       check(
         origin.requests.any(
-          (r) => r.path == path && r.start == 200000 && r.end != 270000,
+          (r) =>
+              r.path == path &&
+              r.start == (path == videoPath ? 200000 : 118080) &&
+              r.end != 240000,
         ),
         '沒有預讀續播位置',
       );
     }
     check(indexed.cacheHits >= 2, '未共用續播資料');
-    print('PASS 音畫索引與續播資料共用');
+    // Leave an index request open, as mpv does during resume. Its old
+    // connection must stop even if the client keeps draining the socket.
+    final probe = await client.getUrl(Uri.parse(indexed.video));
+    probe.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+    final header = await probe.close();
+    final probeDone = header
+        .fold<int>(0, (n, bytes) => n + bytes.length)
+        .onError<HttpException>((_, _) => -1);
+    final invalid = await request(client, indexed.video, range: 'bytes=$size-');
+    check(invalid.status == 416, '無效請求沒有被拒絕');
+    final resumed = await request(
+      client,
+      indexed.video,
+      range: 'bytes=200000-',
+    );
+    expectBytes(resumed, origin.media[videoPath]!, 200000, size - 1, '跳過檔頭續播');
+    check(await probeDone != size, '原來的檔頭請求繼續下載整支影片');
+    check(
+      !origin.requests.any(
+        (r) => r.path == videoPath && r.start >= 65536 && r.start < 200000,
+      ),
+      '續播後仍從片頭抓取',
+    );
+    print('PASS 音畫索引、續播資料共用及回收檔頭連線');
   } finally {
     indexed.close();
     origin.peak = 0;
@@ -300,12 +327,34 @@ Future<void> verify(Origin origin, HttpClient client) async {
   if (parallel == null) throw StateError('無法開啟預讀');
   try {
     final before = origin.requests.length;
-    final replies = await Future.wait([
+    final overlapping = await Future.wait([
       request(client, parallel.video, method: 'HEAD'),
-      request(client, parallel.video, range: 'bytes=0-'),
+      request(client, parallel.video, range: 'bytes=2000000-2262143'),
+      request(client, parallel.video, range: 'bytes=2100000-2327679'),
     ]);
-    check(replies.first.contentLength == size, '並行查詢長度錯誤');
-    expectBytes(replies.last, origin.media[videoPath]!, 0, size - 1, '跨窗預讀');
+    expectBytes(
+      overlapping[1],
+      origin.media[videoPath]!,
+      2000000,
+      2262143,
+      '並行下載',
+    );
+    expectBytes(
+      overlapping.last,
+      origin.media[videoPath]!,
+      2100000,
+      2327679,
+      '重疊下載',
+    );
+    final downloaded = origin.requests
+        .skip(before)
+        .where((r) => r.start >= 2000000)
+        .fold<int>(0, (n, r) => n + r.end - r.start + 1);
+    check(downloaded == 327680, '並行重疊範圍被重複下載');
+    print('PASS 並行重疊範圍只下載一次');
+    check(overlapping.first.contentLength == size, '並行查詢長度錯誤');
+    final full = await request(client, parallel.video, range: 'bytes=0-');
+    expectBytes(full, origin.media[videoPath]!, 0, size - 1, '跨窗預讀');
     final reads = origin.requests.skip(before);
     final prefix = reads.where((r) => r.start == 0);
     check(

@@ -67,7 +67,9 @@ class BtrSession {
   late final String video;
   late final String? audio;
   final _cache = LinkedHashMap<(bool, int, int), Uint8List>();
+  final _loading = <(bool, int, int), _Transfer>{};
   int _cached = 0;
+  int _buffered = 0;
   int cacheHits = 0;
   bool _closed = false;
   bool _playing = false;
@@ -94,13 +96,12 @@ class BtrSession {
     if (_closed) return;
     final start = track.segmentStart(position);
     if (start == null || start < _prefixSize || start >= total) return;
+    track.resuming = position > Duration.zero;
     final job = _Job();
     _pool.jobs.add(job);
     try {
       Future<void> fill(int from, int to) async {
-        final pending = _read(track, from, to, job, true).then<void>((_) {});
-        track.lead = (from, pending);
-        await pending;
+        await _read(track, from, to, job, true);
       }
 
       final end = min(total - 1, start + (track.audio ? 128 : 512) * _kib - 1);
@@ -113,7 +114,6 @@ class BtrSession {
         if (last > end) await fill(end + 1, last);
       }
     } finally {
-      track.lead = null;
       _pool.jobs.remove(job);
       job.stop();
     }
@@ -144,6 +144,7 @@ class BtrSession {
     required bool playing,
     required bool buffering,
   }) {
+    _buffered = bufferedSeconds;
     _playing = playing;
     _buffering = buffering;
     if (playing || buffering) cancelComparison();
@@ -188,16 +189,51 @@ class BtrSession {
   ) async {
     // mpv reopens overlapping, open-ended ranges while probing the index.
     // A new offset can reuse a subrange of any verified window on this track.
-    final key = (track.audio, start, end);
-    final hit = _cache.keys
-        .where((k) => k.$1 == track.audio && k.$2 <= start && start <= k.$3)
-        .lastOrNull;
+    bool covers((bool, int, int) k) =>
+        k.$1 == track.audio && k.$2 <= start && end <= k.$3;
+    final hit = _cache.keys.where(covers).lastOrNull;
     if (hit != null) {
       final saved = _cache.remove(hit)!;
       _cache[hit] = saved;
       cacheHits++;
       return Uint8List.sublistView(saved, start - hit.$2, end + 1 - hit.$2);
     }
+    final overlap = _loading.keys.where(covers).firstOrNull;
+    final key = overlap ?? (track.audio, start, end);
+    final transfer = _loading.putIfAbsent(key, () {
+      final fresh = _Transfer();
+      fresh.bytes = _download(track, start, end, fresh, startup);
+      return fresh;
+    });
+    transfer.readers++;
+    void release() {
+      if (!job.cancel.remove(release)) return;
+      if (--transfer.readers == 0) {
+        _loading.remove(key);
+        transfer.stop();
+      }
+    }
+
+    job.cancel.add(release);
+    try {
+      final data = await transfer.bytes;
+      job.check();
+      if (overlap == null) return data;
+      cacheHits++;
+      return Uint8List.sublistView(data, start - key.$2, end + 1 - key.$2);
+    } finally {
+      release();
+    }
+  }
+
+  Future<Uint8List> _download(
+    _Track track,
+    int start,
+    int end,
+    _Job job,
+    bool startup,
+  ) async {
+    final key = (track.audio, start, end);
     final data = await _pool.block(track, start, end, job, startup: startup);
     job.check();
     if (data.length >= 32 * _kib) {
@@ -234,17 +270,6 @@ class BtrSession {
         response.statusCode = 404;
         return;
       }
-      if (request.method == 'GET') {
-        // A seek inside mpv's own buffer may not need a new request.
-        // Only retire the previous readers when their replacement arrives.
-        if (track.seeking) {
-          for (final reader in track.readers.toList()) {
-            reader.stop();
-          }
-          track.seeking = false;
-        }
-        track.readers.add(job);
-      }
       if (track.failures >= 2) {
         await response.redirect(Uri.parse(track.original), status: 307);
         return;
@@ -280,30 +305,55 @@ class BtrSession {
       // Bound read-ahead to one extra video window. Keep responses ordered
       // even if the second window arrives first, and cancel both on seek.
       final head = request.method == 'HEAD';
+      // A resume opens bytes=0- to read the index, then opens the real
+      // media offset. The header socket can remain writable indefinitely.
+      // Only a valid replacement stream may retire it, never HEAD or 416.
+      if (!head) {
+        if (track.seeking) {
+          for (final reader in track.readers.toList()) {
+            reader.stop();
+          }
+          track.seeking = false;
+        } else if (start >= _prefixSize && end == size - 1) {
+          for (final header in track.headers.toList()) {
+            header.stop();
+          }
+        }
+        track.readers.add(job);
+        if (start == 0 && end == size - 1) track.headers.add(job);
+      }
       var cursor = start;
       var first = true;
       var next = start;
       final pending = Queue<Future<Uint8List>>();
       do {
         final opening = cursor < 256 * _kib;
-        final depth = first || opening || track.audio || _pool.limit < 8
+        if (cursor == _prefixSize &&
+            track.resuming &&
+            track.headers.contains(job)) {
+          // Give mpv one turn to replace the probe before reading from byte 65536.
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+          job.check();
+        }
+        final depth =
+            first ||
+                opening ||
+                track.audio ||
+                _pool.limit < 8 ||
+                _buffered >= 6 ||
+                !_playing
             ? 1
             : 2;
         while (!head && pending.length < depth && next <= end) {
-          if (track.lead case (final offset, final read) when next == offset) {
-            if (pending.isNotEmpty) break;
-            try {
-              await read;
-            } on Exception {
-              // A failed speculative read is retried by the normal path below.
-            }
-            job.check();
-          }
-          final window = first || opening
+          final window = track.audio
+              ? 128 * _kib
+              : first || opening
               ? 256 * _kib
-              : (track.audio ? 512 * _kib : _window);
+              : _buffered >= 6
+              ? 512 * _kib
+              : _window;
           var last = min(end, next + window - 1);
-          for (final key in _cache.keys) {
+          for (final key in _cache.keys.followedBy(_loading.keys)) {
             if (key.$1 != track.audio || key.$3 < next) continue;
             last = min(last, key.$2 > next ? key.$2 - 1 : key.$3);
           }
@@ -368,6 +418,7 @@ class BtrSession {
       job.stop();
       _pool.jobs.remove(job);
       track?.readers.remove(job);
+      track?.headers.remove(job);
       try {
         await response.close();
       } on IOException {

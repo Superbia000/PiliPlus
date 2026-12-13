@@ -22,7 +22,8 @@ class _Track {
   int? total;
   Future<int>? probing;
   Uint8List? prefix;
-  (int, Future<void>)? lead;
+  final headers = <_Job>{};
+  bool resuming = false;
   int segmentBytes = 0;
 
   // Only a complete, flat MP4 segment index can predict a resume range.
@@ -59,6 +60,7 @@ class _Track {
       if (time < 0 || gap < 0 || gap > total! - end) return null;
       var offset = end + gap;
       final target = position.inMilliseconds * scale ~/ 1000;
+      var previousSize = 0;
       for (var i = 0; i < count; i++, entry += 12) {
         final size = data.getUint32(entry);
         final duration = data.getUint32(entry + 4);
@@ -70,8 +72,16 @@ class _Track {
         }
         if (target < time + duration) {
           segmentBytes = size;
+          // mpv aligns audio to the preceding video keyframe. Include the
+          // previous audio fragment within the same 128 KiB warm-up budget.
+          if (audio &&
+              previousSize > 0 &&
+              offset - previousSize >= _prefixSize) {
+            return offset - min(previousSize, 80 * _kib);
+          }
           return offset;
         }
+        previousSize = size;
         time += duration;
         offset += size;
       }
@@ -135,6 +145,12 @@ class _Job {
     }
     cancel.clear();
   }
+}
+
+// The transfer belongs to all overlapping readers, not the first socket.
+class _Transfer extends _Job {
+  late final Future<Uint8List> bytes;
+  int readers = 0;
 }
 
 class _Node {
