@@ -320,8 +320,7 @@ class BtrSession {
           return;
         }
       }
-      // Bound read-ahead to one extra video window. Keep responses ordered
-      // even if the second window arrives first, and cancel both on seek.
+      // Keep queued ranges ordered and cancel them together on seek.
       final head = request.method == 'HEAD';
       // A resume opens bytes=0- to read the index, then opens the real
       // media offset. The header socket can remain writable indefinitely.
@@ -360,19 +359,36 @@ class BtrSession {
           );
           job.check();
         }
-        final depth =
-            (first && !landing) ||
-                opening ||
-                track.audio ||
-                _pool.limit < 8 ||
-                _buffered >= 3 ||
-                !_playing
+        // The old position's buffer says nothing about this seek. Once mpv
+        // requests the new range, pipeline small contiguous reads so the
+        // decoder can start on the first one. Stay below two normal windows.
+        final seekingVideo =
+            landing && !track.audio && cursor < start + 6 * _mib;
+        // When the first read already contains the entire keyframe group,
+        // avoid opening two large batches while software decoding catches up.
+        final resuming =
+            !landing &&
+            !track.audio &&
+            start == track.resumeOffset &&
+            track.segmentBytes <= 512 * _kib &&
+            cursor < start + _mib;
+        final depth = seekingVideo && _playing && _pool.limit >= 12
+            ? 5
+            : (first && !landing) ||
+                  resuming ||
+                  opening ||
+                  track.audio ||
+                  _pool.limit < 8 ||
+                  _buffered >= 3 ||
+                  !_playing
             ? 1
             : 2;
         while (!head && pending.length < depth && next <= end) {
           final window = track.audio
               ? 128 * _kib
-              : landing && next < start + 2 * _mib
+              : seekingVideo
+              ? (next == start ? 256 * _kib : 512 * _kib)
+              : resuming
               ? 512 * _kib
               : first || opening
               ? 256 * _kib

@@ -509,7 +509,8 @@ class _Pool {
 
     unawaited(run(urls.first, false));
     Timer? timer;
-    if (probe && urls.first != track.nativeRoute(config.hosts)) {
+    final native = urls.first == track.nativeRoute(config.hosts);
+    if (probe && !native) {
       for (final url in urls.skip(1)) {
         unawaited(run(url, true));
       }
@@ -518,12 +519,21 @@ class _Pool {
           ? 900
           : (_pieceMs * 1.5).round().clamp(250, 900);
       timer = Timer(
-        Duration(milliseconds: landing ? min(325, delay) : delay),
+        // A busy decoder can delay the first network callback. Give the
+        // signed route time to respond before opening a duplicate range.
+        Duration(
+          milliseconds: native && !probe
+              ? 1200
+              : landing
+              ? min(325, delay)
+              : delay,
+        ),
         () {
           if (race.stopped || winner.isCompleted || active >= limit) return;
           final due = landing ? 650 : delay * 2;
           if (got == 0 ||
               (!probe &&
+                  !native &&
                   start != track.resumeOffset &&
                   (end - start + 1) * (now - begin) / got > due)) {
             unawaited(run(urls[1], true));
@@ -701,9 +711,17 @@ class _Pool {
       // A warm CDN connection can serve a larger slice without a new
       // handshake. Limit fan-out while keeping independently retriable ranges.
       final warm = urls.isNotEmpty && (nodes[urls.first.host]?.bytes ?? 0) > 0;
-      final lanes =
-          warm && onBytes == null && !config.wide && config.connections == 0
-          ? min(slots, track.audio ? 1 : 4)
+      final automatic =
+          warm && onBytes == null && !config.wide && config.connections == 0;
+      // A signed, working source can send a short window in one request.
+      // The ordered reader already pipelines the next windows. Splitting
+      // each again would block delivery on its slowest sub-request.
+      final contiguous =
+          automatic &&
+          length <= 512 * _kib &&
+          urls.first == track.nativeRoute(config.hosts);
+      final lanes = automatic
+          ? min(slots, track.audio || contiguous ? 1 : 4)
           : slots;
       final n = min(lanes, max(1, length ~/ chunk));
       final pieces = await Future.wait([

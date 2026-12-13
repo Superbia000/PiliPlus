@@ -854,6 +854,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       if (generation == _sourceGeneration) onInit?.call();
     } catch (err, stackTrace) {
       if (generation != _sourceGeneration) return;
+      if (dataSource is NetworkSource) discardBtr(dataSource.videoUrls);
       btr?.close();
       btr = null;
       dataStatus.value = DataStatus.error;
@@ -953,7 +954,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       configuration: VideoControllerConfiguration(
         enableHardwareAcceleration: hwdec != null,
         androidAttachSurfaceAfterVideoParameters: false,
-        hwdec: hwdec,
+        // A null decoder selects "auto" even on a software surface.
+        hwdec: Platform.isWindows ? hwdec ?? 'no' : hwdec,
       ),
     );
 
@@ -987,6 +989,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     var player = _videoPlayerController;
 
     if (player == null) {
+      // Open the selected media only after play, alongside the first surface.
+      if (_autoPlay &&
+          !isLive &&
+          _standby == null &&
+          dataSource is NetworkSource &&
+          dataSource.videoUrls.isNotEmpty) {
+        prepareBtr(dataSource, seekTo ?? Duration.zero);
+      }
       player = await _initPlayer();
       if (_playerCount == 0) {
         _removeListeners();
