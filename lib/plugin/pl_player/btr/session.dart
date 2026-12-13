@@ -92,7 +92,7 @@ class BtrSession {
   }
 
   Future<void> _prime(_Track track, Duration position) async {
-    final total = await _pool.size(track);
+    final total = await _pool.size(track, position: position);
     if (_closed) return;
     final start = track.segmentStart(position);
     if (start == null || start < _prefixSize || start >= total) return;
@@ -326,6 +326,7 @@ class BtrSession {
       // A resume opens bytes=0- to read the index, then opens the real
       // media offset. The header socket can remain writable indefinitely.
       // Only a valid replacement stream may retire it, never HEAD or 416.
+      final landing = track.seeking && start >= _prefixSize && end == size - 1;
       if (!head) {
         if (track.seeking) {
           for (final reader in track.readers.toList()) {
@@ -345,29 +346,37 @@ class BtrSession {
       var next = start;
       final pending = Queue<Future<Uint8List>>();
       do {
+        // A seek can stop this reader while its last flush is blocked.
+        // Never enqueue another window for the retired socket.
+        job.check();
         final opening = cursor < 256 * _kib;
-        if (cursor == _prefixSize &&
+        if (cursor == track.headerLength &&
             track.resumeOffset != null &&
             track.headers.contains(job)) {
-          // Give mpv one turn to replace the probe before reading from byte 65536.
-          await Future<void>.delayed(const Duration(milliseconds: 250));
+          // mpv only replaces the audio header after receiving video data.
+          // Let the indexed read win, with a bound for demuxers needing more.
+          await Future<void>.delayed(
+            Duration(milliseconds: track.audio ? 1100 : 250),
+          );
           job.check();
         }
         final depth =
-            first ||
+            (first && !landing) ||
                 opening ||
                 track.audio ||
                 _pool.limit < 8 ||
-                _buffered >= 6 ||
+                _buffered >= 3 ||
                 !_playing
             ? 1
             : 2;
         while (!head && pending.length < depth && next <= end) {
           final window = track.audio
               ? 128 * _kib
+              : landing && next < start + 2 * _mib
+              ? 512 * _kib
               : first || opening
               ? 256 * _kib
-              : _buffered >= 6
+              : _buffered >= 3
               ? 512 * _kib
               : _window;
           var last = min(end, next + window - 1);
@@ -414,7 +423,7 @@ class BtrSession {
           // The socket belongs to mpv, which can close it on a new seek.
           return;
         }
-        if (!track.audio && _seekAt != null) {
+        if (landing && !track.audio && !job.stopped && _seekAt != null) {
           _seeks.insert(0, _pool.now - _seekAt!);
           if (_seeks.length > 3) _seeks.removeLast();
           _seekAt = null;

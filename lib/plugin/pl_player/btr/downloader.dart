@@ -22,6 +22,7 @@ class _Track {
   int? total;
   Future<int>? probing;
   Uint8List? prefix;
+  int headerLength = _prefixSize;
   final headers = <_Job>{};
   int? resumeOffset;
   Completer<Uint8List>? firstSlice;
@@ -95,6 +96,19 @@ class _Track {
   int failures = 0;
   final readers = <_Job>{};
   bool seeking = false;
+
+  // The overseas URL returned by the play API has its own signature.
+  // Keep it intact and only use it alongside the built-in standard set.
+  Uri? nativeRoute(List<String> hosts) {
+    if (hosts.length != defaultHosts.length ||
+        !hosts.every(defaultHosts.contains))
+      return null;
+    return sources
+        .where(
+          (u) => u.host == 'upos-hz-mirrorakam.akamaized.net' && u.port == 443,
+        )
+        .firstOrNull;
+  }
 
   List<Uri> routes(List<String> hosts) {
     final ordinary = sources
@@ -292,6 +306,11 @@ class _Pool {
 
   List<Uri> _rank(_Track track, bool startup) {
     final urls = track.routes(config.hosts);
+    final original = onBytes == null ? track.nativeRoute(config.hosts) : null;
+    if (original != null) {
+      urls.remove(original);
+      urls.insert(0, original);
+    }
     final t = now;
     double score(Uri url) {
       final n = nodes[url.host];
@@ -490,7 +509,7 @@ class _Pool {
 
     unawaited(run(urls.first, false));
     Timer? timer;
-    if (probe) {
+    if (probe && urls.first != track.nativeRoute(config.hosts)) {
       for (final url in urls.skip(1)) {
         unawaited(run(url, true));
       }
@@ -504,7 +523,8 @@ class _Pool {
           if (race.stopped || winner.isCompleted || active >= limit) return;
           final due = landing ? 650 : delay * 2;
           if (got == 0 ||
-              (start != track.resumeOffset &&
+              (!probe &&
+                  start != track.resumeOffset &&
                   (end - start + 1) * (now - begin) / got > due)) {
             unawaited(run(urls[1], true));
           }
@@ -589,13 +609,13 @@ class _Pool {
     throw const HttpException('Incomplete range');
   }
 
-  Future<int> size(_Track track) {
+  Future<int> size(_Track track, {Duration position = Duration.zero}) {
     if (track.probing case final pending?) return pending;
     if (track.total case final size?) return Future.value(size);
-    return track.probing = _probeSize(track);
+    return track.probing = _probeSize(track, position);
   }
 
-  Future<int> _probeSize(_Track track) async {
+  Future<int> _probeSize(_Track track, Duration position) async {
     // Concurrent HEAD and GET share one probe. Either reader may close first.
     final job = _Job();
     jobs.add(job);
@@ -604,16 +624,40 @@ class _Pool {
       final urls = _rank(track, true);
       // Use the winning response for both Content-Range and the MP4 header.
       // Leave slots for the other track while both are opening.
+      final compact =
+          position > Duration.zero && track.nativeRoute(config.hosts) != null;
+      final length = compact ? 32 * _kib : _prefixSize;
       track.prefix = await _piece(
         track,
         urls.take(min(max(1, limit ~/ 2), track.audio ? 2 : 3)).toList(),
         0,
         0,
-        _prefixSize - 1,
+        length - 1,
         job,
         false,
         probe: true,
       );
+      // Some long videos need a larger sidx. Extend the checked header
+      // without fetching the first half a second time.
+      if (compact &&
+          track.total! > length &&
+          track.segmentStart(position) == null) {
+        final rest = await _piece(
+          track,
+          _rank(track, true),
+          0,
+          length,
+          min(_prefixSize, track.total!) - 1,
+          job,
+          true,
+        );
+        track.prefix =
+            (BytesBuilder(copy: false)
+                  ..add(track.prefix!)
+                  ..add(rest))
+                .takeBytes();
+      }
+      track.headerLength = track.prefix!.length;
       return track.total!;
     } finally {
       timer.cancel();
@@ -654,7 +698,14 @@ class _Pool {
         64 * _kib,
         min(spread, min(_mib, (_bps * .6 / 65536).floor() * 65536)),
       );
-      final n = min(slots, max(1, length ~/ chunk));
+      // A warm CDN connection can serve a larger slice without a new
+      // handshake. Limit fan-out while keeping independently retriable ranges.
+      final warm = urls.isNotEmpty && (nodes[urls.first.host]?.bytes ?? 0) > 0;
+      final lanes =
+          warm && onBytes == null && !config.wide && config.connections == 0
+          ? min(slots, track.audio ? 1 : 4)
+          : slots;
+      final n = min(lanes, max(1, length ~/ chunk));
       final pieces = await Future.wait([
         for (int i = 0; i < n; i++)
           _piece(

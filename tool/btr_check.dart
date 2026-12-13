@@ -6,6 +6,7 @@ import '../lib/plugin/pl_player/btr/config.dart';
 import '../lib/plugin/pl_player/btr/session.dart';
 
 const size = 5 * 1024 * 1024 + 123;
+const nativeHost = 'upos-hz-mirrorakam.akamaized.net';
 const videoPath = '/media/video.m4s';
 const audioPath = '/media/audio.m4s';
 const userAgent = 'BTR-local-integration-test';
@@ -25,7 +26,8 @@ class FixtureClient implements HttpClient {
   Future<HttpClientRequest> getUrl(Uri uri) {
     check(
       uri.scheme == 'https' &&
-          uri.host.endsWith('.bilivideo.com') &&
+          (uri.host.endsWith('.bilivideo.com') ||
+              (uri.host == nativeHost && uri.query == 'fixture=original')) &&
           (uri.path == videoPath || uri.path == audioPath),
       '加速器送出了非測試用的媒體網址：$uri',
     );
@@ -206,16 +208,22 @@ Future<void> verify(Origin origin, HttpClient client) async {
   final videoUrl = 'https://${defaultHosts.first}$videoPath';
   final audioUrl = 'https://${defaultHosts.first}$audioPath';
 
-  Future<BtrSession?> open(BtrConfig settings, {String? video}) =>
-      BtrSession.open(
-        config: settings,
-        video: video ?? videoUrl,
-        audio: audioUrl,
-        videoUrls: [video ?? videoUrl],
-        audioUrls: [audioUrl],
-        userAgent: userAgent,
-        referer: referer,
-      );
+  Future<BtrSession?> open(
+    BtrConfig settings, {
+    String? video,
+    bool native = false,
+  }) => BtrSession.open(
+    config: settings,
+    video: video ?? videoUrl,
+    audio: audioUrl,
+    videoUrls: [
+      if (native) 'https://$nativeHost$videoPath?fixture=original',
+      video ?? videoUrl,
+    ],
+    audioUrls: [audioUrl],
+    userAgent: userAgent,
+    referer: referer,
+  );
 
   final defaultSession = await open(BtrConfig());
   defaultSession?.close();
@@ -344,6 +352,63 @@ Future<void> verify(Origin origin, HttpClient client) async {
     origin.peak = 0;
     origin.requests.clear();
   }
+
+  // The fixture still has a complete flat index. A larger index must
+  // be extended at the exact boundary without re-reading the first bytes.
+  for (final large in [false, true]) {
+    final bytes = ByteData.sublistView(origin.media[videoPath]!);
+    if (large) {
+      bytes
+        ..setUint32(0, 40000)
+        ..setUint32(24, 60000);
+    }
+    final route = (await open(config, native: true))!;
+    try {
+      route.prepare(audioOnly: false, position: const Duration(seconds: 5));
+      await request(client, route.video, method: 'HEAD');
+      final resumed = await request(
+        client,
+        route.video,
+        range: 'bytes=200000-240000',
+      );
+      expectBytes(resumed, origin.media[videoPath]!, 200000, 240000, '索引定位');
+      final reads = origin.requests
+          .where((r) => r.path == videoPath && r.start < 65536)
+          .toList();
+      check(
+        reads.length == (large ? 2 : 1) &&
+            reads.first.node == nativeHost &&
+            reads.first.start == 0 &&
+            reads.first.end == 32767 &&
+            (!large || (reads.last.start == 32768 && reads.last.end == 65535)),
+        '原始播放網址或索引延伸範圍不正確',
+      );
+    } finally {
+      route.close();
+      bytes
+        ..setUint32(0, 56)
+        ..setUint32(24, 100000 - 56);
+      origin.requests.clear();
+    }
+  }
+  final custom = (await open(
+    BtrConfig(enabled: true, hosts: [defaultHosts.first]),
+    native: true,
+  ))!;
+  try {
+    await request(client, custom.video, method: 'HEAD');
+    final headers = origin.requests.where(
+      (r) => r.path == videoPath && r.start == 0,
+    );
+    check(
+      headers.length == 1 && headers.single.node == defaultHosts.first,
+      '自選站點應只向指定站點取得索引',
+    );
+  } finally {
+    custom.close();
+    origin.requests.clear();
+  }
+  print('PASS 原始播放網址、分段索引與自選站點');
 
   final parallel = await open(const BtrConfig(enabled: true, connections: 12));
   if (parallel == null) throw StateError('無法開啟預讀');
