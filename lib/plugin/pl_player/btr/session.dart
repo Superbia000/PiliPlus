@@ -96,7 +96,7 @@ class BtrSession {
     if (_closed) return;
     final start = track.segmentStart(position);
     if (start == null || start < _prefixSize || start >= total) return;
-    track.resuming = position > Duration.zero;
+    if (position > Duration.zero) track.resumeOffset = start;
     final job = _Job();
     _pool.jobs.add(job);
     try {
@@ -105,7 +105,16 @@ class BtrSession {
       }
 
       final end = min(total - 1, start + (track.audio ? 128 : 512) * _kib - 1);
-      await fill(start, end);
+      if (!track.audio &&
+          start == track.resumeOffset &&
+          end - start + 1 > _prefixSize) {
+        track.firstSlice = Completer<Uint8List>();
+      }
+      try {
+        await fill(start, end);
+      } finally {
+        track.firstSlice = null;
+      }
       // Keep the first block immediately available. Only extend a large
       // keyframe group while the player has not yet started reading.
       if (!track.audio && !job.stopped && track.readers.isEmpty) {
@@ -216,7 +225,16 @@ class BtrSession {
 
     job.cancel.add(release);
     try {
-      final data = await transfer.bytes;
+      // A player can start decoding the first 64 KiB while the same
+      // request continues. The full transfer still owns retries and caching.
+      final first = track.firstSlice;
+      final data =
+          first != null &&
+              overlap != null &&
+              key.$2 == track.resumeOffset &&
+              end < key.$2 + _prefixSize
+          ? await Future.any([first.future, transfer.bytes])
+          : await transfer.bytes;
       job.check();
       if (overlap == null) return data;
       cacheHits++;
@@ -329,7 +347,7 @@ class BtrSession {
       do {
         final opening = cursor < 256 * _kib;
         if (cursor == _prefixSize &&
-            track.resuming &&
+            track.resumeOffset != null &&
             track.headers.contains(job)) {
           // Give mpv one turn to replace the probe before reading from byte 65536.
           await Future<void>.delayed(const Duration(milliseconds: 250));
@@ -353,6 +371,9 @@ class BtrSession {
               ? 512 * _kib
               : _window;
           var last = min(end, next + window - 1);
+          if (track.firstSlice != null && next == track.resumeOffset) {
+            last = min(last, next + _prefixSize - 1);
+          }
           for (final key in _cache.keys.followedBy(_loading.keys)) {
             if (key.$1 != track.audio || key.$3 < next) continue;
             last = min(last, key.$2 > next ? key.$2 - 1 : key.$3);

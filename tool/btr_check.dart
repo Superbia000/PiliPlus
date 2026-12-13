@@ -51,6 +51,7 @@ class FixtureClient implements HttpClient {
 
 class Origin {
   final media = {videoPath: makeMedia(17), audioPath: makeMedia(89)};
+  Completer<void>? holdResume;
   final requests = <({String path, String node, int start, int end})>[];
   final badHeaders = <String>[];
   bool corruptNext = false;
@@ -123,11 +124,19 @@ class Origin {
             : 'bytes $start-$end/$size',
       );
       response.contentLength = end - start + 1;
-      response.add(
-        wrongRange
-            ? Uint8List(end - start + 1)
-            : Uint8List.sublistView(contents, start, end + 1),
-      );
+      final gate = holdResume;
+      if (path == videoPath && start == 200000 && gate != null) {
+        response.add(Uint8List.sublistView(contents, start, start + 65536));
+        await response.flush();
+        await gate.future.timeout(const Duration(seconds: 3));
+        response.add(Uint8List.sublistView(contents, start + 65536, end + 1));
+      } else {
+        response.add(
+          wrongRange
+              ? Uint8List(end - start + 1)
+              : Uint8List.sublistView(contents, start, end + 1),
+        );
+      }
       await response.close();
     } on SocketException {
       // 客戶端取消備援下載時，連線可在假站寫完前關閉。
@@ -267,6 +276,7 @@ Future<void> verify(Origin origin, HttpClient client) async {
           ..setUint32(24, 100000 - header - 24);
       }
     }
+    origin.holdResume = Completer<void>();
     indexed.prepare(audioOnly: false, position: const Duration(seconds: 5));
     for (
       var i = 0;
@@ -280,16 +290,26 @@ Future<void> verify(Origin origin, HttpClient client) async {
       final url = path == videoPath ? indexed.video : indexed.audio!;
       await request(client, url, method: 'HEAD');
       final start = path == videoPath ? 200000 : 132615;
-      final result = await request(client, url, range: 'bytes=$start-240000');
+      final result = await request(
+        client,
+        url,
+        range: 'bytes=$start-240000',
+      ).timeout(const Duration(seconds: 2));
+      if (path == videoPath) {
+        origin.holdResume!.complete();
+        origin.holdResume = null;
+      }
       expectBytes(result, origin.media[path]!, start, 240000, '索引續播');
+      final offset = path == videoPath ? 200000 : 118080;
+      final end = offset + (path == videoPath ? 512 : 128) * 1024 - 1;
+      final first = origin.requests.where(
+        (r) => r.path == path && r.start >= offset && r.start <= end,
+      );
       check(
-        origin.requests.any(
-          (r) =>
-              r.path == path &&
-              r.start == (path == videoPath ? 200000 : 118080) &&
-              r.end != 240000,
-        ),
-        '沒有預讀續播位置',
+        first.length == 1 &&
+            first.single.start == offset &&
+            first.single.end == end,
+        '續播首段應沿用檔頭線路一次讀取，避免等待多條新連線',
       );
     }
     check(indexed.cacheHits >= 2, '未共用續播資料');
@@ -318,6 +338,8 @@ Future<void> verify(Origin origin, HttpClient client) async {
     );
     print('PASS 音畫索引、續播資料共用及回收檔頭連線');
   } finally {
+    origin.holdResume?.complete();
+    origin.holdResume = null;
     indexed.close();
     origin.peak = 0;
     origin.requests.clear();

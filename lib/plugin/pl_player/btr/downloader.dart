@@ -23,7 +23,8 @@ class _Track {
   Future<int>? probing;
   Uint8List? prefix;
   final headers = <_Job>{};
-  bool resuming = false;
+  int? resumeOffset;
+  Completer<Uint8List>? firstSlice;
   int segmentBytes = 0;
 
   // Only a complete, flat MP4 segment index can predict a resume range.
@@ -394,6 +395,15 @@ class _Pool {
           onBytes?.call(chunk.length);
           count += chunk.length;
           progress(count);
+          // Only publish a complete slice after validating the 206 range.
+          // Later bytes go into a disjoint part of the same buffer.
+          final first = track.firstSlice;
+          if (first != null &&
+              !first.isCompleted &&
+              start == track.resumeOffset &&
+              count >= _prefixSize) {
+            first.complete(Uint8List.sublistView(bytes, 0, _prefixSize));
+          }
         }
       } on IOException {
         if (count < 32 * _kib || count >= length) rethrow;
@@ -493,7 +503,9 @@ class _Pool {
         () {
           if (race.stopped || winner.isCompleted || active >= limit) return;
           final due = landing ? 650 : delay * 2;
-          if (got == 0 || (end - start + 1) * (now - begin) / got > due) {
+          if (got == 0 ||
+              (start != track.resumeOffset &&
+                  (end - start + 1) * (now - begin) / got > due)) {
             unawaited(run(urls[1], true));
           }
         },
@@ -594,7 +606,7 @@ class _Pool {
       // Leave slots for the other track while both are opening.
       track.prefix = await _piece(
         track,
-        urls.take(min(max(1, limit ~/ 2), track.audio ? 3 : 6)).toList(),
+        urls.take(min(max(1, limit ~/ 2), track.audio ? 2 : 3)).toList(),
         0,
         0,
         _prefixSize - 1,
@@ -625,6 +637,13 @@ class _Pool {
     try {
       final urls = _rank(track, startup);
       final length = end - start + 1;
+      // Keep the indexed first read on the connection that returned this
+      // track's header. Don't wait for a new handshake for every 64 KiB.
+      if (startup && start == track.resumeOffset && length <= 512 * _kib) {
+        final winner = urls.indexWhere((u) => u.host == track.probeHost);
+        if (winner > 0) urls.insert(0, urls.removeAt(winner));
+        return await _piece(track, urls, 0, start, end, job, true);
+      }
       final available = track.audio ? min(4, limit) : limit;
       final reserve = available < 8 ? 0 : min(8, (available / 8).ceil());
       final slots = now < restrictedUntil || urls.isEmpty
