@@ -138,6 +138,23 @@ class VideoDetailController extends GetxController
   late VideoItem firstVideo;
   String? videoUrl;
   String? audioUrl;
+  List<String> _btrVideoUrls = const [];
+  List<String> _btrAudioUrls = const [];
+
+  void _setBtrUrls([VideoItem? video, AudioItem? audio]) {
+    if (video == null ||
+        isFileSource ||
+        data.isRestricted ||
+        video.isRestricted ||
+        audio?.isRestricted == true ||
+        data.acceptDesc?.contains('试看') == true) {
+      _btrVideoUrls = const [];
+      _btrAudioUrls = const [];
+      return;
+    }
+    _btrVideoUrls = video.playUrls.toList();
+    _btrAudioUrls = audio?.playUrls.toList() ?? const [];
+  }
   Duration? defaultST;
   Duration? playedTime;
   String playedTimePos(bool hasParams) {
@@ -707,13 +724,15 @@ class VideoDetailController extends GetxController
     videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
 
     /// 根据currentAudioQa 重新设置audioUrl
+    AudioItem? firstAudio;
     if (currentAudioQa != null) {
-      final firstAudio = data.dash!.audio!.firstWhere(
+      firstAudio = data.dash!.audio!.firstWhere(
         (i) => i.id == currentAudioQa!.code,
         orElse: () => data.dash!.audio!.first,
       );
       audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
     }
+    _setBtrUrls(firstVideo, firstAudio);
 
     playerInit();
   }
@@ -749,6 +768,8 @@ class VideoDetailController extends GetxController
           : NetworkSource(
               videoSource: videoUrl!,
               audioSource: audioUrl,
+              videoUrls: _btrVideoUrls,
+              audioUrls: _btrAudioUrls,
             ),
       seekTo: seek,
       duration: data.timeLength == null
@@ -826,6 +847,9 @@ class VideoDetailController extends GetxController
     if (quality == -1) return;
     final result = await _getVideoUrl(quality);
     if (result case Success(:final response)) {
+      data.isRestricted = data.isRestricted ||
+          response.isRestricted ||
+          response.acceptDesc?.contains('试看') == true;
       data.dash!.video!.merge(response.dash?.video);
     }
   }
@@ -874,6 +898,7 @@ class VideoDetailController extends GetxController
     final result = await _getVideoUrl(VideoQuality.hdrVivid.code);
 
     if (result case Success(:final response)) {
+      _setBtrUrls();
       data = response;
       if (data.dash != null) await _supplementVideoQualities();
 
@@ -988,7 +1013,9 @@ class VideoDetailController extends GetxController
         currentAudioQa = AudioQuality.fromCode(firstAudio.id);
       } else {
         audioUrl = '';
+        currentAudioQa = null;
       }
+      _setBtrUrls(firstVideo, firstAudio);
       await initPlayerIfNeeded(autoFullScreenFlag);
     } else {
       _autoPlay.value = false;
@@ -1293,6 +1320,7 @@ class VideoDetailController extends GetxController
     defaultST = null;
     videoUrl = null;
     audioUrl = null;
+    _setBtrUrls();
 
     // danmaku
     savedDanmaku = null;
@@ -1587,6 +1615,7 @@ class VideoDetailController extends GetxController
               Get.back();
               this.videoUrl = videoUrl;
               this.audioUrl = audioUrl;
+              _setBtrUrls();
               playerInit();
             },
             child: const Text('确定'),

@@ -1,0 +1,442 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import '../lib/plugin/pl_player/btr/config.dart';
+import '../lib/plugin/pl_player/btr/session.dart';
+
+const size = 5 * 1024 * 1024 + 123;
+const videoPath = '/media/video.m4s';
+const audioPath = '/media/audio.m4s';
+const userAgent = 'BTR-local-integration-test';
+const referer = 'https://www.bilibili.com/video/BV1localtest';
+
+void check(bool condition, String message) {
+  if (!condition) throw StateError(message);
+}
+
+class FixtureClient implements HttpClient {
+  FixtureClient(this.native, this.port);
+
+  final HttpClient native;
+  final int port;
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri uri) {
+    check(
+      uri.scheme == 'https' &&
+          uri.host.endsWith('.bilivideo.com') &&
+          (uri.path == videoPath || uri.path == audioPath),
+      '加速器送出了非測試用的媒體網址：$uri',
+    );
+    return native.getUrl(
+      uri.replace(
+        scheme: 'http',
+        host: '127.0.0.1',
+        port: port,
+        queryParameters: {...uri.queryParameters, '_node': uri.host},
+      ),
+    );
+  }
+
+  @override
+  void close({bool force = false}) => native.close(force: force);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) {
+    if (invocation.isSetter) return null;
+    return super.noSuchMethod(invocation);
+  }
+}
+
+class Origin {
+  final media = {videoPath: makeMedia(17), audioPath: makeMedia(89)};
+  final requests = <({String path, String node, int start, int end})>[];
+  final badHeaders = <String>[];
+  bool corruptNext = false;
+  int? failAfter;
+  ({String path, String node, int start, int end})? corrupted;
+  int active = 0;
+  int peak = 0;
+
+  static Uint8List makeMedia(int seed) {
+    final contents = Uint8List(size);
+    for (var i = 0; i < contents.length; i++) {
+      contents[i] = (seed + i * 31 + (i >> 8) * 17 + (i >> 16)) & 255;
+    }
+    return contents;
+  }
+
+  Future<void> serve(HttpRequest request) async {
+    final response = request.response;
+    final path = request.uri.path;
+    final contents = media[path];
+    final range = request.headers.value(HttpHeaders.rangeHeader);
+    final match = range == null
+        ? null
+        : RegExp(r'^bytes=(\d+)-(\d*)$').firstMatch(range);
+    if (contents == null || match == null) {
+      badHeaders.add('${request.method} $path Range=$range');
+      response.statusCode = contents == null ? 404 : 400;
+      await response.close();
+      return;
+    }
+
+    if (request.headers.value(HttpHeaders.userAgentHeader) != userAgent ||
+        request.headers.value(HttpHeaders.refererHeader) != referer) {
+      badHeaders.add('$path 的 User-Agent 或 Referer 不符');
+    }
+    final start = int.parse(match[1]!);
+    final end = match[2]!.isEmpty ? size - 1 : int.parse(match[2]!);
+    final node = request.uri.queryParameters['_node']!;
+    final attempt = (path: path, node: node, start: start, end: end);
+    requests.add(attempt);
+    if (start > end || end >= size) {
+      response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+      response.headers.set(HttpHeaders.contentRangeHeader, 'bytes */$size');
+      await response.close();
+      return;
+    }
+
+    if (failAfter != null && start >= failAfter!) {
+      response.statusCode = 503;
+      await response.close();
+      return;
+    }
+    active++;
+    if (active > peak) peak = active;
+    final wrongRange = corruptNext && path == videoPath;
+    if (wrongRange) {
+      corruptNext = false;
+      corrupted = attempt;
+    }
+    try {
+      await Future<void>.delayed(const Duration(milliseconds: 55));
+      response.statusCode = HttpStatus.partialContent;
+      response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+      response.headers.set(
+        HttpHeaders.contentRangeHeader,
+        wrongRange
+            ? 'bytes ${start + 1}-$end/$size'
+            : 'bytes $start-$end/$size',
+      );
+      response.contentLength = end - start + 1;
+      response.add(
+        wrongRange
+            ? Uint8List(end - start + 1)
+            : Uint8List.sublistView(contents, start, end + 1),
+      );
+      await response.close();
+    } on SocketException {
+      // 客戶端取消備援下載時，連線可在假站寫完前關閉。
+    } on HttpException {
+      // 播放已取得其他節點的資料後，可提早關閉這條連線。
+    } finally {
+      active--;
+    }
+  }
+}
+
+class MediaReply {
+  MediaReply(this.status, this.contentLength, this.contentRange, this.bytes);
+
+  final int status;
+  final int contentLength;
+  final String? contentRange;
+  final Uint8List bytes;
+}
+
+Future<MediaReply> request(
+  HttpClient client,
+  String url, {
+  String method = 'GET',
+  String? range,
+}) async {
+  final outgoing = await client.openUrl(method, Uri.parse(url));
+  if (range != null) outgoing.headers.set(HttpHeaders.rangeHeader, range);
+  final incoming = await outgoing.close();
+  final body = BytesBuilder(copy: false);
+  await for (final chunk in incoming) {
+    body.add(chunk);
+  }
+  return MediaReply(
+    incoming.statusCode,
+    incoming.contentLength,
+    incoming.headers.value(HttpHeaders.contentRangeHeader),
+    body.takeBytes(),
+  );
+}
+
+void expectBytes(
+  MediaReply reply,
+  Uint8List expected,
+  int start,
+  int end,
+  String label,
+) {
+  check(reply.status == HttpStatus.partialContent, '$label 未回傳 206');
+  check(reply.contentRange == 'bytes $start-$end/$size', '$label 範圍標頭錯誤');
+  final length = end - start + 1;
+  check(reply.bytes.length == length, '$label 回傳資料長度錯誤');
+  for (var i = 0; i < length; i++) {
+    if (reply.bytes[i] != expected[start + i]) {
+      throw StateError('$label 在第 ${start + i} 個位元組讀到錯誤資料');
+    }
+  }
+}
+
+Future<void> verify(Origin origin, HttpClient client) async {
+  final config = BtrConfig(
+    enabled: true,
+    connections: 4,
+    hosts: defaultHosts,
+    audio: true,
+  );
+  final videoUrl = 'https://${defaultHosts.first}$videoPath';
+  final audioUrl = 'https://${defaultHosts.first}$audioPath';
+
+  Future<BtrSession?> open(BtrConfig settings, {String? video}) =>
+      BtrSession.open(
+        config: settings,
+        video: video ?? videoUrl,
+        audio: audioUrl,
+        videoUrls: [video ?? videoUrl],
+        audioUrls: [audioUrl],
+        userAgent: userAgent,
+        referer: referer,
+      );
+
+  final defaultSession = await open(BtrConfig());
+  defaultSession?.close();
+  check(defaultSession == null, '加速應預設關閉');
+  check(
+    defaultHosts.length == 12 && defaultHosts.toSet().length == 12,
+    '預設應有 12 個不同的節點',
+  );
+  check(defaultHosts.every(validHost), '內建節點未通過網域驗證');
+  check(!validHost('spoof.bilivideo.com.example.test'), '相似網域應遭拒絕');
+  check(!validHost('https://${defaultHosts.first}'), '節點欄位只接受網域');
+  final outside = await open(
+    config,
+    video: 'https://spoof.bilivideo.com.example.test$videoPath',
+  );
+  outside?.close();
+  check(outside == null, '非媒體網域不應被代理');
+  check(origin.requests.isEmpty, '停用或拒絕的網址不應發送媒體請求');
+
+  final videoOnly = await open(
+    const BtrConfig(enabled: true, connections: 4, audio: false),
+  );
+  if (videoOnly == null) throw StateError('關閉音訊加速不應停用視訊加速');
+  try {
+    check(
+      videoOnly.audio == null || videoOnly.audio == audioUrl,
+      '關閉音訊加速後，音軌仍使用本機通道',
+    );
+  } finally {
+    videoOnly.close();
+  }
+  print('PASS 預設關閉、網域限制與音訊開關');
+
+  final session = await open(config);
+  if (session == null) throw StateError('未建立加速工作階段');
+  final video = session.video;
+  var stopped = false;
+  try {
+    final audio = session.audio;
+    check(Uri.parse(video).host == '127.0.0.1', '視訊未使用本機通道');
+    check(
+      audio != null && audio != video && Uri.parse(audio).host == '127.0.0.1',
+      '音訊未建立獨立的本機通道',
+    );
+    final videoBytes = origin.media[videoPath]!;
+    final audioBytes = origin.media[audioPath]!;
+
+    const firstEnd = 512 * 1024 - 1;
+    expectBytes(
+      await request(client, video, range: 'bytes=0-$firstEnd'),
+      videoBytes,
+      0,
+      firstEnd,
+      '首段視訊',
+    );
+    final startup = origin.requests.where((item) => item.path == videoPath);
+    check(startup.map((item) => item.start).toSet().length > 1, '首段視訊沒有拆分');
+    check(startup.map((item) => item.node).toSet().length > 1, '首段視訊沒有使用多個節點');
+    check(
+      origin.peak >= 2 && origin.peak <= 4,
+      '首段同時連線數應介於 2 至 4，實際為 ${origin.peak}',
+    );
+    print('PASS 首段拆分、多節點並行與連線上限');
+
+    final count = origin.requests.length;
+    expectBytes(
+      await request(client, video, range: 'bytes=17023-250000'),
+      videoBytes,
+      17023,
+      250000,
+      '播放器重讀部分範圍',
+    );
+    check(origin.requests.length == count, '重讀首段不應再下載');
+
+    final head = await request(client, video, method: 'HEAD');
+    check(
+      head.status == HttpStatus.ok && head.bytes.isEmpty,
+      'HEAD 應回傳 200 且沒有內容',
+    );
+    check(head.contentLength == size, 'HEAD 未提供正確檔案大小');
+
+    const tailStart = size - 90 * 1024;
+    expectBytes(
+      await request(client, video, range: 'bytes=$tailStart-'),
+      videoBytes,
+      tailStart,
+      size - 1,
+      '開放範圍',
+    );
+    expectBytes(
+      await request(client, audio!, range: 'bytes=100-65635'),
+      audioBytes,
+      100,
+      65635,
+      '獨立音訊範圍',
+    );
+    final invalid = await request(client, video, range: 'bytes=$size-');
+    check(
+      invalid.status == HttpStatus.requestedRangeNotSatisfiable,
+      '超出檔尾應回傳 416',
+    );
+    check(invalid.contentRange == 'bytes */$size', '416 未提供正確檔案大小');
+    print('PASS 雙軌、HEAD、開放範圍與 416');
+
+    const seekStart = 2 * 1024 * 1024 + 33;
+    const seekEnd = seekStart + 256 * 1024 - 1;
+    const seekRange = 'bytes=$seekStart-$seekEnd';
+    final beforeFailure = origin.requests.length;
+    session.seek();
+    origin.corruptNext = true;
+    expectBytes(
+      await request(client, video, range: seekRange),
+      videoBytes,
+      seekStart,
+      seekEnd,
+      '首次跳轉與錯誤範圍重試',
+    );
+    final corrupted = origin.corrupted;
+    if (corrupted == null) throw StateError('測試未送出刻意錯誤的 Content-Range');
+    final recovery = origin.requests.skip(beforeFailure).toList();
+    final wrongIndex = recovery.indexOf(corrupted);
+    check(
+      wrongIndex >= 0 &&
+          recovery
+              .skip(wrongIndex + 1)
+              .any(
+                (item) =>
+                    item.path == corrupted.path &&
+                    item.start <= corrupted.start &&
+                    item.end >= corrupted.end,
+              ),
+      '範圍校驗錯誤後沒有重新取回受影響的資料',
+    );
+    final beforeCache = origin.requests.length;
+    final hits = session.cacheHits;
+    session.seek();
+    expectBytes(
+      await request(client, video, range: seekRange),
+      videoBytes,
+      seekStart,
+      seekEnd,
+      '重複跳轉',
+    );
+    check(session.cacheHits == hits + 1, '重複跳轉沒有命中快取');
+    check(origin.requests.length == beforeCache, '快取命中仍向假站要求資料');
+    print('PASS 錯誤範圍重試與跳轉快取');
+
+    session.playback(bufferedSeconds: 2, playing: true, buffering: true);
+    check(RegExp(r'\d').hasMatch(session.status), '播放狀態沒有連線或傳輸數字');
+    session.playback(bufferedSeconds: 20, playing: false, buffering: false);
+    check(session.canCompare, '收到完整視訊後無法比較節點');
+    final interrupted = session.compare();
+    session.playback(bufferedSeconds: 10, playing: true, buffering: false);
+    var cancelled = false;
+    try {
+      await interrupted;
+    } on StateError catch (error) {
+      cancelled = error.message.contains('停止');
+    }
+    check(cancelled && !session.canCompare, '恢復播放後應停止比較');
+    session.playback(bufferedSeconds: 20, playing: false, buffering: false);
+    final beforeCompare = origin.requests.length;
+    final comparison = await session.compare();
+    const labels = {'精選 4', '標準 12', '放寬 12', '全部 22'};
+    check(
+      comparison.length == labels.length &&
+          labels.every((label) => (comparison[label] ?? 0) > 0),
+      '節點比較結果不完整：$comparison',
+    );
+    check(origin.requests.length > beforeCompare, '節點比較沒有實際下載');
+    check(origin.badHeaders.isEmpty, '請求標頭錯誤：${origin.badHeaders}');
+    print('PASS 節點實測與媒體請求標頭');
+
+    final disconnected = Completer<void>();
+    session.onInterrupted = disconnected.complete;
+    origin.failAfter = firstEnd + 1;
+    try {
+      await request(client, video, range: 'bytes=0-900000');
+    } on IOException {
+      // The receiver must reopen the original stream after a truncated 206.
+    }
+    await disconnected.future.timeout(const Duration(seconds: 3));
+    final direct = await client.getUrl(Uri.parse(video));
+    direct.followRedirects = false;
+    final redirect = await direct.close();
+    check(
+      redirect.statusCode == 307 &&
+          redirect.headers.value(HttpHeaders.locationHeader) == videoUrl,
+      '下載中斷後應回到原站',
+    );
+    await redirect.drain<void>();
+    origin.failAfter = null;
+    print('PASS 恢復播放中止比較、片段中斷後退回原站');
+
+    session.close();
+    stopped = true;
+    try {
+      final response = await request(client, video, range: 'bytes=0-1023');
+      check(response.status >= 400, '停止加速後仍能使用本機通道');
+    } on SocketException {
+      // 關閉本機服務後，連不上端口是預期結果。
+    } on HttpException {
+      // 連線被關閉時，用戶端也可能收到 HTTP 連線錯誤。
+    }
+    print('PASS 關閉本機通道');
+  } finally {
+    if (!stopped) session.close();
+  }
+}
+
+Future<void> main() async {
+  final origin = Origin();
+  final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  final outside = Zone.current;
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+  final upstreams = <HttpClient>[];
+  server.listen(origin.serve);
+  try {
+    await HttpOverrides.runZoned(
+      () => verify(origin, client),
+      createHttpClient: (_) {
+        final native = outside.run(HttpClient.new);
+        upstreams.add(native);
+        return FixtureClient(native, server.port);
+      },
+    ).timeout(const Duration(seconds: 90));
+    print('PASS BTR 播放加速整合驗證');
+  } finally {
+    client.close(force: true);
+    for (final upstream in upstreams) {
+      upstream.close(force: true);
+    }
+    await server.close(force: true);
+  }
+}

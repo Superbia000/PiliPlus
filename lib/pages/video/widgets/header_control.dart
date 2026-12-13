@@ -33,6 +33,8 @@ import 'package:PiliPlus/pages/video/introduction/ugc/widgets/menu_row.dart';
 import 'package:PiliPlus/pages/video/widgets/header_layout.dart';
 import 'package:PiliPlus/pages/video/widgets/header_mixin.dart';
 import 'package:PiliPlus/pages/video/widgets/time_battery_mixin.dart';
+import 'package:PiliPlus/plugin/pl_player/btr/preferences.dart';
+import 'package:PiliPlus/plugin/pl_player/btr/settings_dialog.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
@@ -413,6 +415,27 @@ class HeaderControlState extends State<HeaderControl>
                         VideoUtils.cdnService = result;
                         setting.put(SettingBoxKey.CDNService, result.name);
                         SmartDialog.showToast('已设置为 ${result.desc}，正在重载视频');
+                        videoDetailCtr.queryVideoUrl(fromReset: true);
+                      }
+                    },
+                  ),
+                if (!isFileSource)
+                  ListTile(
+                    dense: true,
+                    title: const Text('BTR 点播加速', style: titleStyle),
+                    leading: const Icon(Icons.speed, size: 20),
+                    subtitle: Text(
+                      BtrPrefs.read().enabled ? '已开启' : '已关闭',
+                      style: subTitleStyle,
+                    ),
+                    onTap: () async {
+                      Get.back();
+                      final saved = await showBtrSettings(
+                        context,
+                        session: plPlayerController.btr,
+                      );
+                      if (saved == true) {
+                        SmartDialog.showToast('已保存，正在重载视频');
                         videoDetailCtr.queryVideoUrl(fromReset: true);
                       }
                     },

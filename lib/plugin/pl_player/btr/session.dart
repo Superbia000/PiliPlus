@@ -1,0 +1,394 @@
+// Ported from BTR Desktop. See BTR-LICENSE.
+import 'dart:async';
+import 'dart:collection';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'config.dart';
+
+part 'downloader.dart';
+
+class BtrSession {
+  BtrSession._(this._server, this._pool, this._video, this._audio) {
+    final random = Random.secure();
+    final token = List.generate(
+      16,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+    final root = 'http://127.0.0.1:${_server.port}/$token';
+    video = '$root/video.m4s';
+    audio = _audio == null ? null : '$root/audio.m4s';
+    _server.listen(_serve);
+  }
+
+  static Future<BtrSession?> open({
+    required BtrConfig config,
+    required String video,
+    required String? audio,
+    required List<String> videoUrls,
+    required List<String> audioUrls,
+    required String userAgent,
+    required String referer,
+  }) async {
+    if (!config.enabled) return null;
+    _Track? track(String original, List<String> urls, bool audio) {
+      final sources = urls
+          .map(Uri.tryParse)
+          .whereType<Uri>()
+          .where(_media)
+          .toSet();
+      if (sources.isEmpty) return null;
+      final clicked = Uri.tryParse(original);
+      final direct = clicked != null && _media(clicked)
+          ? original
+          : sources.first.toString();
+      return _Track(direct, sources.toList(), audio);
+    }
+
+    final visual = track(video, videoUrls, false);
+    if (visual == null) return null;
+    final sound = config.audio && audio != null
+        ? track(audio, audioUrls, true)
+        : null;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    return BtrSession._(
+      server,
+      _Pool(config, userAgent, referer),
+      visual,
+      sound,
+    );
+  }
+
+  final HttpServer _server;
+  final _Pool _pool;
+  final _Track _video;
+  final _Track? _audio;
+  late final String video;
+  late final String? audio;
+  final _cache = LinkedHashMap<(bool, int, int), Uint8List>();
+  int _cached = 0;
+  int cacheHits = 0;
+  bool _closed = false;
+  bool _playing = false;
+  bool _buffering = false;
+  int _delivered = 0;
+  int _fallbacks = 0;
+  void Function()? onInterrupted;
+  int? _seekAt;
+  final _seeks = <int>[];
+  (int, Uint8List)? _sample;
+  _Pool? _trial;
+  String _comparison = '';
+  int _comparisonId = 0;
+
+  String get status {
+    final nodes = _pool.nodes.entries.where((e) => e.value.bytes > 0).toList()
+      ..sort((a, b) => b.value.bytes.compareTo(a.value.bytes));
+    final title = _closed
+        ? '已停止'
+        : _video.failures >= 2
+        ? '已切回原播放来源'
+        : _delivered == 0
+        ? '等待视频数据'
+        : '加速已生效';
+    return '$title · ${_pool.active}/${_pool.limit} 条连接 · ${nodes.length} 个站点\n'
+        '已交付 ${(_delivered / _mib).toStringAsFixed(2)} MiB · '
+        '接收 ${(_pool.received / _mib).toStringAsFixed(2)} MiB · '
+        '${(_pool.speed / _mib).toStringAsFixed(2)} MiB/s\n'
+        '重试 ${_pool.retries} · 补抓 ${_pool.rescued} · 回退 $_fallbacks · 缓存命中 $cacheHits'
+        '${nodes.isEmpty ? '' : '\n主要站点 ${nodes.first.key}'}'
+        '${_seeks.isEmpty ? '' : '\n跳转取数 ${_seeks.join(' / ')} ms'}'
+        '${_comparison.isEmpty ? '' : '\n$_comparison'}';
+  }
+
+  void playback({
+    required int bufferedSeconds,
+    required bool playing,
+    required bool buffering,
+  }) {
+    _playing = playing;
+    _buffering = buffering;
+    if (playing || buffering) cancelComparison();
+    if (playing || buffering) _pool.playback(bufferedSeconds, buffering);
+  }
+
+  void seek() {
+    cancelComparison();
+    _seekAt = _pool.now;
+    _video.seeking = true;
+    _audio?.seeking = true;
+    _pool.startup();
+  }
+
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    cancelComparison();
+    onInterrupted = null;
+    _pool.close();
+    unawaited(_server.close(force: true));
+    _cache.clear();
+    _sample = null;
+  }
+
+  Future<Uint8List> _read(_Track track, int start, int end, _Job job) async {
+    final startup = track.next != start;
+    // mpv reopens overlapping, open-ended ranges while probing the index.
+    // A new offset can reuse a subrange of any verified window on this track.
+    final key = (track.audio, start, end);
+    final hit = _cache.keys
+        .where((k) => k.$1 == track.audio && k.$2 <= start && start <= k.$3)
+        .lastOrNull;
+    if (hit != null) {
+      final saved = _cache.remove(hit)!;
+      _cache[hit] = saved;
+      cacheHits++;
+      track.next = min(hit.$3, end) + 1;
+      return Uint8List.sublistView(saved, start - hit.$2, track.next - hit.$2);
+    }
+    final data = await _pool.block(track, start, end, job, startup: startup);
+    job.check();
+    track.next = end + 1;
+    if (data.length >= 32 * _kib) {
+      _cached -= _cache.remove(key)?.length ?? 0;
+      _cache[key] = data;
+      _cached += data.length;
+      while (_cache.length > 24 || _cached > 96 * _mib) {
+        _cached -= _cache.remove(_cache.keys.first)!.length;
+      }
+    }
+    if (!track.audio && data.length >= 64 * _kib) _sample = (start, data);
+    return data;
+  }
+
+  Future<void> _serve(HttpRequest request) async {
+    final response = request.response;
+    final path = request.uri.path;
+    final track = path == Uri.parse(video).path
+        ? _video
+        : audio != null && path == Uri.parse(audio!).path
+        ? _audio
+        : null;
+    final job = _Job();
+    _pool.jobs.add(job);
+    unawaited(
+      response.done.then<void>(
+        (_) => job.stop(),
+        onError: (Object _) => job.stop(),
+      ),
+    );
+    bool sent = false;
+    try {
+      if (track == null || !const ['GET', 'HEAD'].contains(request.method)) {
+        response.statusCode = 404;
+        return;
+      }
+      if (request.method == 'GET') {
+        // A seek inside mpv's own buffer may not need a new request.
+        // Only retire the previous readers when their replacement arrives.
+        if (track.seeking) {
+          for (final reader in track.readers.toList()) {
+            reader.stop();
+          }
+          track.seeking = false;
+          track.next = -1;
+        }
+        track.readers.add(job);
+      }
+      if (track.failures >= 2) {
+        await response.redirect(Uri.parse(track.original), status: 307);
+        return;
+      }
+      final range = request.headers[HttpHeaders.rangeHeader]?.join(',');
+      final match = range == null
+          ? null
+          : RegExp(r'^bytes=(\d*)-(\d*)$').firstMatch(range);
+      final size = await _pool.size(track, job);
+      int start = 0;
+      int end = size - 1;
+      if (range != null) {
+        if (match == null || (match[1]!.isEmpty && match[2]!.isEmpty)) {
+          start = size;
+        } else if (match[1]!.isEmpty) {
+          start = max(0, size - (int.tryParse(match[2]!) ?? 0));
+        } else {
+          start = int.tryParse(match[1]!) ?? size;
+          end = min(end, int.tryParse(match[2]!) ?? end);
+        }
+        if (start > end || start >= size) {
+          response.statusCode = 416;
+          response.headers.set(HttpHeaders.contentRangeHeader, 'bytes */$size');
+          return;
+        }
+      }
+      // mpv often requests the entire remaining file. Bound memory and flush
+      // each verified window before downloading the next one.
+      final head = request.method == 'HEAD';
+      var cursor = start;
+      var first = true;
+      do {
+        var last = min(end, cursor + (first ? 512 * _kib : _window) - 1);
+        for (final key in _cache.keys) {
+          if (key.$1 == track.audio && key.$2 > cursor)
+            last = min(last, key.$2 - 1);
+        }
+        final bytes = head ? null : await _read(track, cursor, last, job);
+        job.check();
+        if (first) {
+          response.headers
+            ..set(
+              HttpHeaders.contentTypeHeader,
+              track.audio ? 'audio/mp4' : 'video/mp4',
+            )
+            ..set(HttpHeaders.acceptRangesHeader, 'bytes')
+            ..set(HttpHeaders.cacheControlHeader, 'no-store');
+          if (range != null) {
+            response.statusCode = 206;
+            response.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes $start-$end/$size',
+            );
+          }
+          response.contentLength = end - start + 1;
+          if (bytes == null) return;
+          first = false;
+        }
+        sent = true;
+        try {
+          response.add(bytes!);
+          await response.flush();
+        } on IOException {
+          // The socket belongs to mpv, which can close it on a new seek.
+          return;
+        }
+        if (!track.audio && _seekAt != null) {
+          _seeks.insert(0, _pool.now - _seekAt!);
+          if (_seeks.length > 3) _seeks.removeLast();
+          _seekAt = null;
+        }
+        _delivered += bytes.length;
+        cursor += bytes.length;
+      } while (cursor <= end);
+      track.failures = 0;
+    } on Exception {
+      if (!job.stopped && track != null && !_closed) {
+        track.failures++;
+        track.next = -1;
+        _fallbacks++;
+        if (!sent) {
+          await response.redirect(Uri.parse(track.original), status: 307);
+        } else {
+          // A 206 already has headers. Reopen the original URLs at the
+          // current position instead of retrying the same truncated stream.
+          track.failures = 2;
+          onInterrupted?.call();
+        }
+      }
+    } finally {
+      job.stop();
+      _pool.jobs.remove(job);
+      track?.readers.remove(job);
+      try {
+        await response.close();
+      } on IOException {
+        // The player can abandon an open-ended range on seek or track change.
+      }
+    }
+  }
+
+  bool get canCompare =>
+      !_closed && !_playing && !_buffering && _sample != null && _trial == null;
+
+  void cancelComparison() {
+    _comparisonId++;
+    _trial?.close();
+    _trial = null;
+    _comparison = '';
+  }
+
+  Future<Map<String, int>> compare() async {
+    if (!canCompare) throw StateError('请先播放视频，再暂停比较');
+    final token = ++_comparisonId;
+    final deadline = _pool.now + 15000;
+    while (_pool.active > 0 && _pool.now < deadline) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      if (token != _comparisonId) throw StateError('比较已停止');
+    }
+    if (_pool.active > 0) throw StateError('播放器仍在缓冲，请稍后重试');
+    final (offset, sample) = _sample!;
+    final length = min(sample.length, 2 * _mib);
+    final groups = [
+      ('精選 4', defaultHosts.take(4).toList(), false),
+      ('標準 12', defaultHosts, false),
+      ('放寬 12', defaultHosts, true),
+      ('全部 22', [...mainlandHosts, ...overseasHosts], false),
+    ];
+    final times = {for (final group in groups) group.$1: <int>[]};
+    var traffic = 0;
+    try {
+      for (int i = 0; i < 16; i++) {
+        if (token != _comparisonId) throw StateError('比较已停止');
+        final round = i ~/ 4;
+        final (name, hosts, wide) = groups[(i + round) % 4];
+        _comparison = '正在比较 ${i + 1}/16 · $name';
+        final trial = _Pool(
+          BtrConfig(enabled: true, hosts: hosts, wide: wide, connections: 16),
+          _pool.userAgent,
+          _pool.referer,
+          onBytes: (count) {
+            traffic += count;
+            if (traffic > 44 * _mib) throw const HttpException('Traffic limit');
+          },
+        );
+        _trial = trial;
+        final track = _Track(_video.original, _video.sources, false)
+          ..total = _video.total;
+        final job = _Job();
+        trial.jobs.add(job);
+        final timeout = Timer(const Duration(seconds: 5), job.stop);
+        final start = (sample.length - length) * round ~/ 3;
+        try {
+          for (int part = 0; part < 2; part++) {
+            final pos = start + part * length ~/ 2;
+            final end = start + (part + 1) * length ~/ 2 - 1;
+            final bytes = await trial.block(
+              track,
+              offset + pos,
+              offset + end,
+              job,
+              startup: part == 0,
+            );
+            for (int j = 0; j < bytes.length; j++) {
+              if (bytes[j] != sample[pos + j]) {
+                throw const HttpException('Sample mismatch');
+              }
+            }
+          }
+          times[name]!.add(max(1, trial.now));
+        } on Exception {
+          if (token != _comparisonId) throw StateError('比较已停止');
+          if (traffic > 44 * _mib) throw StateError('已达到本次流量上限');
+          if (trial.restrictedUntil > 0) throw StateError('站点暂时限制请求，已停止比较');
+          // Failed or mismatched samples are never ranked.
+        } finally {
+          timeout.cancel();
+          trial.close();
+        }
+      }
+      final results = <String, int>{};
+      for (final entry in times.entries) {
+        final values = entry.value..sort();
+        if (values.length == 4)
+          results[entry.key] = ((values[1] + values[2]) / 2).round();
+      }
+      if (results.isEmpty) throw StateError('没有站点组通过四轮数据核对');
+      return results;
+    } finally {
+      if (token == _comparisonId) {
+        _trial = null;
+        _comparison = '';
+      }
+    }
+  }
+}

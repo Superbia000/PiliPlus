@@ -1,4 +1,4 @@
-import 'dart:async' show StreamSubscription, Timer;
+import 'dart:async' show Completer, StreamSubscription, Timer;
 import 'dart:convert' show ascii, utf8;
 import 'dart:io' show Platform;
 import 'dart:math' show max, min;
@@ -18,6 +18,8 @@ import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/models_new/video/video_shot/data.dart';
 import 'package:PiliPlus/pages/danmaku/danmaku_model.dart';
 import 'package:PiliPlus/pages/sponsor_block/block_mixin.dart';
+import 'package:PiliPlus/plugin/pl_player/btr/preferences.dart';
+import 'package:PiliPlus/plugin/pl_player/btr/session.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_status.dart';
 import 'package:PiliPlus/plugin/pl_player/models/double_tap_type.dart';
@@ -695,6 +697,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       .._playerCount += 1;
   }
 
+  BtrSession? btr;
+  int _sourceGeneration = 0;
+  Future<void>? _sourceChange;
+
   bool _processing = false;
   bool get processing => _processing;
 
@@ -728,8 +734,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     bool autoFullScreenFlag = false,
     int? rotate,
   }) async {
+    final generation = ++_sourceGeneration;
+    final previous = _sourceChange;
+    final change = Completer<void>();
+    _sourceChange = change.future;
+    _processing = true;
     try {
-      _processing = true;
+      if (previous != null) await previous;
+      if (_playerCount == 0 || generation != _sourceGeneration) return;
       this.isLive = isLive;
       _videoType = videoType ?? VideoType.ugc;
       this.width = width;
@@ -756,11 +768,17 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         await pause(notify: false);
       }
 
-      if (_playerCount == 0) {
-        return;
-      }
+      if (_playerCount == 0 || generation != _sourceGeneration) return;
+      btr?.close();
+      btr = null;
       // 配置Player 音轨、字幕等等
-      await _createVideoController(dataSource, seekTo, volume, rotate);
+      await _createVideoController(
+        dataSource,
+        seekTo,
+        volume,
+        rotate,
+        generation,
+      );
 
       if (_playerCount == 0) {
         _removeListeners();
@@ -770,8 +788,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         return;
       }
 
+      if (generation != _sourceGeneration) return;
       updateDuration(duration ?? _videoPlayerController!.state.duration);
       position.value = buffered.value = seekTo?.inSeconds ?? 0;
+      _updateBtrPlayback();
 
       dataStatus.value = .loaded;
 
@@ -780,15 +800,22 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
 
       await _initializePlayer();
-      onInit?.call();
+      if (generation == _sourceGeneration) onInit?.call();
     } catch (err, stackTrace) {
+      if (generation != _sourceGeneration) return;
+      btr?.close();
+      btr = null;
       dataStatus.value = DataStatus.error;
       if (kDebugMode) {
         debugPrint(stackTrace.toString());
         debugPrint('plPlayer err:  $err');
       }
     } finally {
-      _processing = false;
+      if (identical(_sourceChange, change.future)) {
+        _processing = false;
+        _sourceChange = null;
+      }
+      change.complete();
     }
   }
 
@@ -900,6 +927,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     Duration? seekTo,
     Volume? volume,
     int? rotate,
+    int generation,
   ) async {
     isBuffering.value = false;
     _heartDuration = 0;
@@ -932,23 +960,79 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       'video-rotate': ?rotate?.toString(),
     };
 
+    if (_playerCount == 0 || generation != _sourceGeneration) return;
     String video = dataSource.videoSource;
-    if (dataSource.audioSource case final audio? when (audio.isNotEmpty)) {
-      if (onlyPlayAudio.value) {
-        video = audio;
-      } else {
-        // dely_open need provide length
-        video =
-            ('edl://'
-            '!no_chapters;'
-            // '!delay_open,media_type=video;'
-            '%${isFileSource ? utf8.encode(video).length : video.length}%$video;'
-            '!new_stream;!no_chapters;'
-            // '!delay_open,media_type=audio;'
-            '%${isFileSource ? utf8.encode(audio).length : audio.length}%$audio');
+    String? audioSource = dataSource.audioSource;
+    if (!isLive &&
+        dataSource is NetworkSource &&
+        dataSource.videoUrls.isNotEmpty) {
+      BtrSession? session;
+      try {
+        final config = BtrPrefs.read();
+        if (config.enabled) {
+          session = await BtrSession.open(
+            config: config,
+            video: video,
+            audio: audioSource,
+            videoUrls: dataSource.videoUrls,
+            audioUrls: dataSource.audioUrls,
+            userAgent: BrowserUa.pc,
+            referer: HttpString.baseUrl,
+          );
+        }
+      } catch (error) {
+        if (kDebugMode) debugPrint('BTR unavailable: ${error.runtimeType}');
       }
+      if (_playerCount == 0 || generation != _sourceGeneration) {
+        session?.close();
+        return;
+      }
+      if (session != null) {
+        btr = session;
+        video = session.video;
+        audioSource = session.audio ?? audioSource;
+        session.playback(bufferedSeconds: 0, playing: false, buffering: true);
+      }
+    }
+
+    String mediaUrl(String visual, String? sound) {
+      if (sound == null || sound.isEmpty) return visual;
+      if (onlyPlayAudio.value) return sound;
+      return 'edl://!no_chapters;'
+          '%${utf8.encode(visual).length}%$visual;'
+          '!new_stream;!no_chapters;'
+          '%${utf8.encode(sound).length}%$sound';
+    }
+
+    if (audioSource != null && audioSource.isNotEmpty) {
       audioFilterExtras(volume, map: extras);
     }
+    if (btr case final session?) {
+      session.onInterrupted = () async {
+        if (_sourceChange case final pending?) await pending;
+        if (btr != session || generation != _sourceGeneration) return;
+        btr = null;
+        final current = _videoPlayerController!;
+        final start = current.state.position;
+        final playing = current.state.playing;
+        session.close();
+        SmartDialog.showToast('加速连接中断，已切回原播放来源');
+        try {
+          await current.open(
+            Media(
+              mediaUrl(dataSource.videoSource, dataSource.audioSource),
+              start: start,
+              extras: extras,
+            ),
+            play: playing,
+          );
+        } catch (error) {
+          if (generation == _sourceGeneration) dataStatus.value = DataStatus.error;
+          if (kDebugMode) debugPrint('BTR resume failed: ${error.runtimeType}');
+        }
+      };
+    }
+    video = mediaUrl(video, audioSource);
 
     assert(!isLive || seekTo == null);
     await player.open(
@@ -958,6 +1042,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         extras: extras.isEmpty ? null : extras,
       ),
       play: false,
+    );
+  }
+
+  void _updateBtrPlayback({bool? playing, bool? buffering}) {
+    btr?.playback(
+      bufferedSeconds: max(0, buffered.value - position.value),
+      playing: playing ?? _videoPlayerController!.state.playing,
+      buffering: buffering ?? isBuffering.value,
     );
   }
 
@@ -1034,6 +1126,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _subscriptions = [
       /// playing
       stream.playing.listen((bool playing) {
+        _updateBtrPlayback(playing: playing);
         if (playing) {
           playerStatus = .playing;
           _stopWakeLockTimer();
@@ -1068,6 +1161,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       stream.completed.listen((bool completed) {
         if (completed) {
           playerStatus = .completed;
+          _updateBtrPlayback(playing: false, buffering: false);
           _startWakeLockTimer();
 
           for (final element in _statusListeners) {
@@ -1088,6 +1182,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           }
 
           this.position.value = posInSeconds;
+          _updateBtrPlayback();
 
           makeHeartBeat(posInSeconds);
         }
@@ -1101,10 +1196,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         _updateIOSPip();
       }),
       stream.buffer.listen((Duration buffer) {
-        buffered.value = buffer.inSeconds;
+        if (buffered.value != buffer.inSeconds) {
+          buffered.value = buffer.inSeconds;
+          _updateBtrPlayback();
+        }
       }),
       stream.buffering.listen((bool buffering) {
         isBuffering.value = buffering;
+        _updateBtrPlayback(buffering: buffering);
         if (!playerStatus.isCompleted) {
           _stopWakeLockTimer();
           _updatePlaybackState();
@@ -1188,6 +1287,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (_playerCount == 0) return;
 
     _heartDuration = position.inSeconds;
+    btr?.seek();
 
     danmakuController?.clear();
     try {
@@ -1656,6 +1756,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
 
     _playerCount = 0;
+    _sourceGeneration++;
+    btr?.close();
+    btr = null;
     if (removeSafeArea) {
       showSystemBar();
     }

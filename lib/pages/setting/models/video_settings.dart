@@ -6,6 +6,8 @@ import 'package:PiliPlus/models/common/video/video_decode_type.dart';
 import 'package:PiliPlus/pages/setting/models/model.dart';
 import 'package:PiliPlus/pages/setting/widgets/ordered_multi_select_dialog.dart';
 import 'package:PiliPlus/pages/setting/widgets/select_dialog.dart';
+import 'package:PiliPlus/plugin/pl_player/btr/preferences.dart';
+import 'package:PiliPlus/plugin/pl_player/btr/settings_dialog.dart';
 import 'package:PiliPlus/plugin/pl_player/models/audio_output_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/hwdec_type.dart';
 import 'package:PiliPlus/utils/filtering_text.dart';
@@ -59,6 +61,16 @@ List<SettingsModel> get videoSettings => [
     getSubtitle: () =>
         '当前使用：${VideoUtils.cdnService.desc}，部分 CDN 可能失效，如无法播放请尝试切换',
     onTap: _showCDNDialog,
+  ),
+  NormalModel(
+    title: 'BTR 点播加速',
+    leading: const Icon(Icons.speed),
+    getSubtitle: () => BtrPrefs.read().enabled ? '已开启' : '已关闭',
+    onTap: (context, setState) async {
+      if (await showBtrSettings(context) == true && context.mounted) {
+        setState();
+      }
+    },
   ),
   NormalModel(
     title: '直播 CDN 设置',

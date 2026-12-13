@@ -28,6 +28,7 @@ class PlayUrlModel {
   String? from;
   String? result;
   String? message;
+  bool isRestricted = false;
   int? quality;
   String? format;
   int? timeLength;
@@ -78,7 +79,19 @@ class PlayUrlModel {
     return best;
   }
 
+  static bool hasPlaybackRestriction(Map<String, dynamic> json) {
+    final drmType = json['drm_tech_type'];
+    final drmUri = json['bilidrm_uri'] ?? json['bilidrmUri'];
+    return json['is_preview'] == true ||
+        json['is_preview'] == 1 ||
+        json['is_drm'] == true ||
+        json['is_drm'] == 1 ||
+        (drmType is int && drmType > 0) ||
+        (drmUri is String && drmUri.isNotEmpty);
+  }
+
   PlayUrlModel.fromJson(Map<String, dynamic> json) {
+    isRestricted = hasPlaybackRestriction(json);
     from = json['from'];
     result = json['result'];
     message = json['message'];
@@ -247,6 +260,7 @@ class Durl {
 }
 
 abstract class BaseItem {
+  bool isRestricted = false;
   late int id;
   String? baseUrl;
   List<String>? backupUrl;
@@ -278,6 +292,7 @@ abstract class BaseItem {
   });
 
   BaseItem.fromJson(Map<String, dynamic> json) {
+    isRestricted = PlayUrlModel.hasPlaybackRestriction(json);
     id = json['id'];
     baseUrl = json['baseUrl'] ?? json['base_url'];
     backupUrl = ((json['backupUrl'] ?? json['backup_url']) as List?)

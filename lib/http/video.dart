@@ -300,6 +300,11 @@ abstract final class VideoHttp {
             final videoInfo = result['video_info'];
             if (videoInfo != null) {
               data = PlayUrlModel.fromJson(videoInfo);
+              final arc = result['arc'];
+              data.isRestricted = data.isRestricted ||
+                  PlayUrlModel.hasPlaybackRestriction(result) ||
+                  (arc is Map<String, dynamic> &&
+                      PlayUrlModel.hasPlaybackRestriction(arc));
               final progress = result['watch_progress'];
               if (progress != null) {
                 data.lastPlayTime =
@@ -332,12 +337,14 @@ abstract final class VideoHttp {
           case .pgc:
             final result = res.data['result'];
             data = PlayUrlModel.fromJson(result['video_info'])
+              ..isRestricted = true
               ..lastPlayTime =
                   result['play_view_business_info']?['user_status']?['watch_progress']?['current_watch_progress'];
 
           case .pugv:
             final result = res.data['data'];
             data = PlayUrlModel.fromJson(result)
+              ..isRestricted = true
               ..lastPlayTime =
                   result['play_view_business_info']?['user_status']?['watch_progress']?['current_watch_progress'];
         }

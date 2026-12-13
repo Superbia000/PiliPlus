@@ -1,0 +1,538 @@
+// Ported from BTR Desktop. See BTR-LICENSE.
+part of 'session.dart';
+
+const _kib = 1024;
+const _mib = 1024 * _kib;
+const _window = 4 * _mib;
+
+bool _media(Uri url) =>
+    url.scheme == 'https' &&
+    url.userInfo.isEmpty &&
+    RegExp(r'\.(m4s|mp4|flv)$', caseSensitive: false).hasMatch(url.path) &&
+    (validHost(url.host) ||
+        url.host.endsWith('.akamaized.net') ||
+        url.host.endsWith('.hdslb.com'));
+
+class _Track {
+  _Track(this.original, this.sources, this.audio);
+  final String original;
+  final List<Uri> sources;
+  final bool audio;
+  int? total;
+  int next = -1;
+  int failures = 0;
+  final readers = <_Job>{};
+  bool seeking = false;
+
+  List<Uri> routes(List<String> hosts) {
+    final ordinary = sources
+        .where(
+          (s) =>
+              !s.host.contains('.mcdn.') &&
+              !s.path.startsWith('/v1/resource/') &&
+              s.queryParameters['os'] != 'mcdn',
+        )
+        .toList();
+    if (ordinary.isEmpty) return sources;
+    final donor = ordinary
+        .where((s) => !s.host.endsWith('.akamaized.net'))
+        .firstOrNull;
+    final home = hosts.where(mainlandHosts.contains).toList();
+    final away = hosts.where(overseasHosts.contains).toList();
+    final order = hosts.length > 8 && home.isNotEmpty && away.isNotEmpty
+        ? [
+            for (int i = 0; i < max(home.length, away.length); i++) ...[
+              if (i < home.length) home[i],
+              if (i < away.length) away[i],
+            ],
+            ...hosts.where((h) => !home.contains(h) && !away.contains(h)),
+          ]
+        : hosts;
+    return {
+      for (final host in order.where(validHost).take(32))
+        for (final url in donor == null ? ordinary : [donor])
+          url.replace(host: host, port: 443),
+      ...ordinary.where((u) => hosts.contains(u.host)),
+    }.toList();
+  }
+}
+
+// A player request can outlive a seek or a disconnected socket.
+class _Job {
+  bool stopped = false;
+  final Set<void Function()> cancel = {};
+
+  void check() {
+    if (stopped) throw const HttpException('Cancelled');
+  }
+
+  void stop() {
+    if (stopped) return;
+    stopped = true;
+    for (final fn in cancel.toList()) {
+      fn();
+    }
+    cancel.clear();
+  }
+}
+
+class _Node {
+  double speed = 0;
+  int last = 0;
+  int misses = 0;
+  int rest = 0;
+  int bytes = 0;
+}
+
+class _Pool {
+  _Pool(this.config, this.userAgent, this.referer, {this.onBytes})
+    : limit = config.connections == 0 ? 16 : config.connections {
+    client
+      ..autoUncompress = false
+      ..connectionTimeout = const Duration(milliseconds: 5500)
+      ..idleTimeout = const Duration(seconds: 15);
+  }
+
+  final BtrConfig config;
+  final String userAgent;
+  final String referer;
+  final void Function(int)? onBytes;
+  final client = HttpClient();
+  final clock = Stopwatch()..start();
+  final nodes = <String, _Node>{};
+  final jobs = <_Job>{};
+  final _queue = Queue<Completer<void>>();
+  final _rates = Queue<(int, int, bool)>();
+  int get now => clock.elapsedMilliseconds;
+  int limit;
+  int active = 0;
+  int received = 0;
+  int retries = 0;
+  int rescued = 0;
+  int restrictedUntil = 0;
+  int _restUntil = 0;
+  int _changed = 0;
+  int _start = 0;
+  int _pressure = 0;
+  int _lastBuffer = 0;
+  double _baseline = 0;
+  double _pieceMs = 0;
+  double _bps = 0;
+  static const steps = [8, 12, 16, 24, 32, 48, 64];
+
+  void close() {
+    for (final job in jobs.toList()) {
+      job.stop();
+    }
+    client.close(force: true);
+  }
+
+  void _wake() {
+    while (_queue.isNotEmpty && active < limit) {
+      active++;
+      _queue.removeFirst().complete();
+    }
+  }
+
+  Future<void> _enter(_Job job, bool urgent) async {
+    job.check();
+    if (active < limit) {
+      active++;
+      return;
+    }
+    final ready = Completer<void>();
+    void cancel() {
+      if (_queue.remove(ready))
+        ready.completeError(const HttpException('Cancelled'));
+    }
+
+    job.cancel.add(cancel);
+    if (urgent) {
+      _queue.addFirst(ready);
+    } else {
+      _queue.addLast(ready);
+    }
+    try {
+      await ready.future;
+    } finally {
+      job.cancel.remove(cancel);
+    }
+  }
+
+  double get speed {
+    final t = now;
+    while (_rates.isNotEmpty && t - _rates.first.$1 > 5000) {
+      _rates.removeFirst();
+    }
+    if (_rates.isEmpty) return 0;
+    return (received - _rates.first.$2) * 1000 / max(250, t - _rates.first.$1);
+  }
+
+  void _set(int count) {
+    limit = count;
+    _changed = now;
+    _baseline = 0;
+    _wake();
+  }
+
+  void startup() {
+    _start = now;
+    if (config.connections == 0 && limit < 16 && now >= _restUntil) _set(16);
+  }
+
+  void playback(int buffer, bool stalled) {
+    if (config.connections != 0) return;
+    final t = now;
+    final rate = speed;
+    final busy = active > 0 && _rates.isNotEmpty && t - _rates.last.$1 < 1500;
+    if (!busy || buffer > _lastBuffer || buffer >= 6) _pressure = t;
+    _lastBuffer = buffer;
+    final index = steps.indexOf(limit);
+    if (t - _changed < 2500) return;
+    if (_baseline > 0 && t - _changed >= 10000) {
+      if (rate < _baseline &&
+          _rates.isNotEmpty &&
+          _rates.where((e) => e.$3).length >= _rates.length * .6) {
+        _restUntil = t + 90000;
+        _set(steps[index - 1]);
+        return;
+      }
+      _baseline = 0;
+    }
+    if (index > 0 && buffer >= 15 && !stalled) {
+      _set(steps[index - 1]);
+    } else if (t >= _restUntil &&
+        index < steps.length - 1 &&
+        _baseline == 0 &&
+        (stalled || (busy && t - _pressure >= 1000))) {
+      _set(steps[index + 1]);
+      _baseline = rate;
+    } else if (index > 0 && t - _start > 30000 && !busy && !stalled) {
+      _set(steps[index - 1]);
+    }
+  }
+
+  List<Uri> _rank(_Track track, bool startup) {
+    final urls = track.routes(config.hosts);
+    final t = now;
+    double score(Uri url) {
+      final n = nodes[url.host];
+      if (n == null || t - n.last > 90000) return 0;
+      if (n.rest > t) return -1;
+      return n.speed / (1 + n.misses);
+    }
+
+    final order = urls.asMap().map((i, u) => MapEntry(u, i));
+    urls.sort((a, b) {
+      final cmp = score(b).compareTo(score(a));
+      return cmp == 0 ? order[a]!.compareTo(order[b]!) : cmp;
+    });
+    final wide =
+        config.wide &&
+        !track.audio &&
+        limit >= 12 &&
+        config.hosts.length == 12 &&
+        config.hosts.every(defaultHosts.contains);
+    final count = wide ? 12 : (startup ? 8 : 6);
+    final best = urls.where((u) => score(u) >= 0).take(count).toList();
+    if (!startup && best.length == count) {
+      final fresh = urls.skip(count).where((u) => score(u) == 0).firstOrNull;
+      if (fresh != null) best.last = fresh;
+    }
+    return best;
+  }
+
+  // Validate the server's coordinates before accepting any bytes. A short,
+  // otherwise valid response can resume from the last verified offset.
+  Future<Uint8List> _attempt(
+    _Track track,
+    Uri url,
+    int start,
+    int end,
+    _Job job,
+    bool urgent,
+    void Function(int) progress,
+  ) async {
+    await _enter(job, urgent);
+    final node = nodes.putIfAbsent(url.host, _Node.new);
+    HttpClientRequest? request;
+    final begin = now;
+    void abort() => request?.abort(const HttpException('Cancelled'));
+    job.cancel.add(abort);
+    final timeout = Timer(const Duration(seconds: 15), abort);
+    try {
+      job.check();
+      final req = request = await client.getUrl(url);
+      if (job.stopped) abort();
+      job.check();
+      req.followRedirects = false;
+      req.headers
+        ..set(HttpHeaders.rangeHeader, 'bytes=$start-$end')
+        ..set(HttpHeaders.acceptEncodingHeader, 'identity')
+        ..set(HttpHeaders.userAgentHeader, userAgent)
+        ..set(HttpHeaders.refererHeader, referer);
+      final response = await req.close().timeout(
+        const Duration(milliseconds: 5500),
+      );
+      final status = response.statusCode;
+      if (status == 412 || status == 429) {
+        restrictedUntil = _restUntil = now + 180000;
+        if (config.connections == 0)
+          _set(steps[max(0, steps.indexOf(limit) - 1)]);
+      }
+      final range = response.headers.value(HttpHeaders.contentRangeHeader);
+      final match = RegExp('^bytes $start-$end/([0-9]+)\$')
+          .firstMatch(range ?? '');
+      final total = match == null ? null : int.tryParse(match[1]!);
+      final length = end - start + 1;
+      if (status != 206 ||
+          total == null ||
+          total <= end ||
+          (track.total != null && track.total != total) ||
+          (response.contentLength >= 0 && response.contentLength != length)) {
+        await response.listen(null).cancel();
+        throw HttpException('Invalid media response ($status)');
+      }
+      final bytes = Uint8List(length);
+      var count = 0;
+      try {
+        await for (final chunk in response.timeout(
+          const Duration(seconds: 4),
+        )) {
+          job.check();
+          if (now - begin > 15000) throw TimeoutException('Transfer timeout');
+          if (count + chunk.length > length)
+            throw const HttpException('Oversized range');
+          bytes.setRange(count, count + chunk.length, chunk);
+          received += chunk.length;
+          if (_rates.isEmpty || now - _rates.last.$1 >= 250) {
+            _rates.add((now, received - chunk.length, active >= limit * .8));
+            while (_rates.length > 21) {
+              _rates.removeFirst();
+            }
+          }
+          onBytes?.call(chunk.length);
+          count += chunk.length;
+          progress(count);
+        }
+      } on IOException {
+        if (count < 32 * _kib || count >= length) rethrow;
+      } on TimeoutException {
+        if (count < 32 * _kib || count >= length) rethrow;
+      }
+      job.check();
+      if ((count < length && count < 32 * _kib) ||
+          (track.total != null && track.total != total)) {
+        throw const HttpException('Inconsistent media');
+      }
+      track.total = total;
+      final elapsed = max(1, now - begin);
+      final rate = count * 1000 / elapsed;
+      node
+        ..last = now
+        ..misses = 0
+        ..bytes += count
+        ..speed = node.speed == 0 ? rate : node.speed * .7 + rate * .3;
+      _pieceMs = _pieceMs == 0
+          ? elapsed.toDouble()
+          : _pieceMs * .8 + elapsed * .2;
+      _bps = _bps == 0 ? rate : _bps * .8 + rate * .2;
+      return Uint8List.sublistView(bytes, 0, count);
+    } on Exception {
+      abort();
+      if (!job.stopped) {
+        node.last = now;
+        if (++node.misses >= 2) node.rest = now + 90000;
+      }
+      rethrow;
+    } finally {
+      timeout.cancel();
+      job.cancel.remove(abort);
+      active--;
+      _wake();
+    }
+  }
+
+  // Duplicate a slow piece only while useful. The first valid result wins.
+  Future<Uint8List> _race(
+    _Track track,
+    List<Uri> urls,
+    int start,
+    int end,
+    _Job parent, {
+    bool probe = false,
+    bool landing = false,
+  }) async {
+    final race = _Job();
+    parent.check();
+    parent.cancel.add(race.stop);
+    final winner = Completer<Uint8List>();
+    var pending = 0;
+    var got = 0;
+    final begin = now;
+    Future<void> run(Uri url, bool backup) async {
+      pending++;
+      try {
+        final data = await _attempt(
+          track,
+          url,
+          start,
+          end,
+          race,
+          backup || probe,
+          (n) {
+            if (!backup) got = n;
+          },
+        );
+        if (!winner.isCompleted) {
+          if (backup) rescued++;
+          winner.complete(data);
+        }
+      } on Exception catch (e) {
+        if (pending == 1 && !winner.isCompleted) winner.completeError(e);
+      } on Error catch (error, stack) {
+        if (!winner.isCompleted) winner.completeError(error, stack);
+      } finally {
+        pending--;
+      }
+    }
+
+    unawaited(run(urls.first, false));
+    Timer? timer;
+    if (probe) {
+      for (final url in urls.skip(1)) {
+        unawaited(run(url, true));
+      }
+    } else if (urls.length > 1) {
+      final delay = _pieceMs == 0
+          ? 900
+          : (_pieceMs * 1.5).round().clamp(250, 900);
+      timer = Timer(
+        Duration(milliseconds: landing ? min(325, delay) : delay),
+        () {
+          if (race.stopped || winner.isCompleted || active >= limit) return;
+          final due = landing ? 650 : delay * 2;
+          if (got == 0 || (end - start + 1) * (now - begin) / got > due) {
+            unawaited(run(urls[1], true));
+          }
+        },
+      );
+    }
+    try {
+      return await winner.future;
+    } finally {
+      timer?.cancel();
+      race.stop();
+      parent.cancel.remove(race.stop);
+    }
+  }
+
+  Future<Uint8List> _piece(
+    _Track track,
+    List<Uri> urls,
+    int index,
+    int start,
+    int end,
+    _Job job,
+    bool landing, {
+    bool probe = false,
+  }) async {
+    final bytes = BytesBuilder(copy: false);
+    for (var round = 0; round < 3; round++) {
+      job.check();
+      final direct = round == 2 || urls.isEmpty || now < restrictedUntil;
+      if (direct && onBytes != null)
+        throw const HttpException('Trial unavailable');
+      final rotated = direct
+          ? [track.sources.first]
+          : [
+              for (int i = 0; i < urls.length; i++)
+                urls[(index + i + round) % urls.length],
+            ];
+      try {
+        final chunk = await _race(
+          track,
+          rotated,
+          start + bytes.length,
+          end,
+          job,
+          landing: landing,
+          probe: probe && round == 0,
+        );
+        bytes.add(chunk);
+        if (bytes.length == end - start + 1) return bytes.takeBytes();
+      } on Exception {
+        if (round == 2 || now < restrictedUntil) rethrow;
+        job.check();
+      }
+      retries++;
+    }
+    throw const HttpException('Incomplete range');
+  }
+
+  Future<int> size(_Track track, _Job job) async {
+    if (track.total == null) {
+      final urls = _rank(track, true);
+      await _piece(
+        track,
+        urls.take(min(limit, track.audio ? 2 : limit)).toList(),
+        0,
+        0,
+        0,
+        job,
+        false,
+        probe: true,
+      );
+    }
+    return track.total!;
+  }
+
+  Future<Uint8List> block(
+    _Track track,
+    int start,
+    int end,
+    _Job parent, {
+    required bool startup,
+  }) async {
+    final job = _Job();
+    parent.check();
+    parent.cancel.add(job.stop);
+    final timeout = Timer(const Duration(seconds: 25), job.stop);
+    try {
+      final urls = _rank(track, startup);
+      final length = end - start + 1;
+      final available = track.audio ? min(4, limit) : limit;
+      final reserve = available < 8 ? 0 : min(8, (available / 8).ceil());
+      final slots = now < restrictedUntil || urls.isEmpty
+          ? 1
+          : (startup ? min(22, available) : available - reserve);
+      final spread = (length / min(max(4, urls.length), slots)).ceil();
+      final chunk = max(
+        64 * _kib,
+        min(spread, min(_mib, (_bps * .6 / 65536).floor() * 65536)),
+      );
+      final n = min(slots, max(1, length ~/ chunk));
+      final pieces = await Future.wait([
+        for (int i = 0; i < n; i++)
+          _piece(
+            track,
+            urls,
+            i,
+            start + i * length ~/ n,
+            start + (i + 1) * length ~/ n - 1,
+            job,
+            startup && start > 0,
+          ),
+      ], eagerError: true);
+      job.check();
+      if (pieces.length == 1) return pieces.first;
+      final result = BytesBuilder(copy: false);
+      pieces.forEach(result.add);
+      return result.takeBytes();
+    } finally {
+      timeout.cancel();
+      job.stop();
+      parent.cancel.remove(job.stop);
+    }
+  }
+}
