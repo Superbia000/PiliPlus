@@ -182,6 +182,7 @@ class _BtrSettingsDialogState extends State<_BtrSettingsDialog> {
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('开启 BTR 加速'),
+              subtitle: const Text('桌面端进入视频页时会预读音视频，最多缓存 4.25 MiB'),
               value: _enabled,
               onChanged: (value) => setState(() => _enabled = value),
             ),

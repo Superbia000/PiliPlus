@@ -4,6 +4,7 @@ part of 'session.dart';
 const _kib = 1024;
 const _mib = 1024 * _kib;
 const _window = 2 * _mib;
+const _prefixSize = 64 * _kib;
 
 bool _media(Uri url) =>
     url.scheme == 'https' &&
@@ -20,6 +21,65 @@ class _Track {
   final bool audio;
   int? total;
   Future<int>? probing;
+  Uint8List? prefix;
+  (int, Future<void>)? lead;
+  int segmentBytes = 0;
+
+  // Only a complete, flat MP4 segment index can predict a resume range.
+  // The player still chooses the actual byte offset.
+  int? segmentStart(Duration position) {
+    final bytes = prefix;
+    if (bytes == null) return null;
+    if (position <= Duration.zero) return bytes.length;
+    final data = ByteData.sublistView(bytes);
+    var box = 0;
+    while (box + 8 <= bytes.length) {
+      final length = data.getUint32(box);
+      final end = box + length;
+      if (length < 8 || end > bytes.length) return null;
+      if (data.getUint32(box + 4) != 0x73696478) {
+        // sidx
+        box = end;
+        continue;
+      }
+      if (length < 32) return null;
+      final version = bytes[box + 8];
+      final scale = data.getUint32(box + 16);
+      if (version > 1 || scale == 0) return null;
+      var entry = box + (version == 0 ? 32 : 40);
+      if (entry > end) return null;
+      final count = data.getUint16(entry - 2);
+      if (entry + count * 12 > end) return null;
+      var time = version == 0
+          ? data.getUint32(box + 20)
+          : data.getUint64(box + 20);
+      final gap = version == 0
+          ? data.getUint32(box + 24)
+          : data.getUint64(box + 28);
+      if (time < 0 || gap < 0 || gap > total! - end) return null;
+      var offset = end + gap;
+      final target = position.inMilliseconds * scale ~/ 1000;
+      for (var i = 0; i < count; i++, entry += 12) {
+        final size = data.getUint32(entry);
+        final duration = data.getUint32(entry + 4);
+        if (size == 0 ||
+            size >= 0x80000000 ||
+            size > total! - offset ||
+            duration == 0) {
+          return null;
+        }
+        if (target < time + duration) {
+          segmentBytes = size;
+          return offset;
+        }
+        time += duration;
+        offset += size;
+      }
+      return null;
+    }
+    return null;
+  }
+
   String? probeHost;
   int failures = 0;
   final readers = <_Job>{};
@@ -282,13 +342,16 @@ class _Pool {
           _set(steps[max(0, steps.indexOf(limit) - 1)]);
       }
       final range = response.headers.value(HttpHeaders.contentRangeHeader);
-      final match = RegExp('^bytes $start-$end/([0-9]+)\$')
+      final match = RegExp('^bytes $start-([0-9]+)/([0-9]+)\$')
           .firstMatch(range ?? '');
-      final total = match == null ? null : int.tryParse(match[1]!);
-      final length = end - start + 1;
+      final total = match == null ? null : int.tryParse(match[2]!);
+      final last = match == null ? null : int.tryParse(match[1]!);
+      // HTTP ranges ending beyond EOF are clipped to the real last byte.
+      final length = (total == null ? end : min(end, total - 1)) - start + 1;
       if (status != 206 ||
           total == null ||
-          total <= end ||
+          length <= 0 ||
+          last != start + length - 1 ||
           (track.total != null && track.total != total) ||
           (response.contentLength >= 0 && response.contentLength != length)) {
         await response.listen(null).cancel();
@@ -327,11 +390,7 @@ class _Pool {
         throw const HttpException('Inconsistent media');
       }
       track.total = total;
-      // A one-byte size probe says nothing about sustained throughput.
-      if (length == 1) {
-        track.probeHost = url.host;
-        return bytes;
-      }
+      if (start == 0) track.probeHost = url.host;
       final elapsed = max(1, now - begin);
       final rate = count * 1000 / elapsed;
       node
@@ -385,7 +444,7 @@ class _Pool {
           start,
           end,
           race,
-          backup || probe,
+          backup || probe || landing,
           (n) {
             if (!backup) got = n;
           },
@@ -489,7 +548,10 @@ class _Pool {
           probe: probe && round == 0,
         );
         bytes.add(chunk);
-        if (bytes.length == end - start + 1) return bytes.takeBytes();
+        if (bytes.length == end - start + 1 ||
+            (probe && start + bytes.length == track.total)) {
+          return bytes.takeBytes();
+        }
       } on Exception {
         if (direct || (onBytes != null && round >= 1)) rethrow;
         job.check();
@@ -500,8 +562,9 @@ class _Pool {
   }
 
   Future<int> size(_Track track) {
+    if (track.probing case final pending?) return pending;
     if (track.total case final size?) return Future.value(size);
-    return track.probing ??= _probeSize(track);
+    return track.probing = _probeSize(track);
   }
 
   Future<int> _probeSize(_Track track) async {
@@ -511,12 +574,14 @@ class _Pool {
     final timer = Timer(const Duration(seconds: 12), job.stop);
     try {
       final urls = _rank(track, true);
-      await _piece(
+      // Use the winning response for both Content-Range and the MP4 header.
+      // Leave slots for the other track while both are opening.
+      track.prefix = await _piece(
         track,
-        urls.take(min(limit, track.audio ? 2 : limit)).toList(),
+        urls.take(min(max(1, limit ~/ 2), track.audio ? 3 : 6)).toList(),
         0,
         0,
-        0,
+        _prefixSize - 1,
         job,
         false,
         probe: true,

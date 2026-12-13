@@ -82,6 +82,43 @@ class BtrSession {
   String _comparison = '';
   int _comparisonId = 0;
 
+  // mpv opens EDL tracks in sequence. Fetch both headers and the
+  // beginning of the selected segments without waiting for a second seek.
+  void prepare({required bool audioOnly, required Duration position}) {
+    if (!audioOnly) _prime(_video, position).ignore();
+    if (_audio case final audio?) _prime(audio, position).ignore();
+  }
+
+  Future<void> _prime(_Track track, Duration position) async {
+    final total = await _pool.size(track);
+    if (_closed) return;
+    final start = track.segmentStart(position);
+    if (start == null || start < _prefixSize || start >= total) return;
+    final job = _Job();
+    _pool.jobs.add(job);
+    try {
+      Future<void> fill(int from, int to) async {
+        final pending = _read(track, from, to, job, true).then<void>((_) {});
+        track.lead = (from, pending);
+        await pending;
+      }
+
+      final end = min(total - 1, start + (track.audio ? 128 : 512) * _kib - 1);
+      await fill(start, end);
+      // Keep the first block immediately available. Only extend a large
+      // keyframe group while the player has not yet started reading.
+      if (!track.audio && !job.stopped && track.readers.isEmpty) {
+        final length = min<int>(4 * _mib, track.segmentBytes + 256 * _kib);
+        final last = min(total - 1, start + length - 1);
+        if (last > end) await fill(end + 1, last);
+      }
+    } finally {
+      track.lead = null;
+      _pool.jobs.remove(job);
+      job.stop();
+    }
+  }
+
   String get status {
     final nodes = _pool.nodes.entries.where((e) => e.value.bytes > 0).toList()
       ..sort((a, b) => b.value.bytes.compareTo(a.value.bytes));
@@ -218,6 +255,11 @@ class BtrSession {
           : RegExp(r'^bytes=(\d*)-(\d*)$').firstMatch(range);
       final size = await _pool.size(track);
       job.check();
+      if (track.prefix case final prefix?) {
+        track.prefix = null;
+        _cache[(track.audio, 0, prefix.length - 1)] = prefix;
+        _cached += prefix.length;
+      }
       int start = 0;
       int end = size - 1;
       if (range != null) {
@@ -243,9 +285,21 @@ class BtrSession {
       var next = start;
       final pending = Queue<Future<Uint8List>>();
       do {
-        final depth = first || track.audio || _pool.limit < 8 ? 1 : 2;
+        final opening = cursor < 256 * _kib;
+        final depth = first || opening || track.audio || _pool.limit < 8
+            ? 1
+            : 2;
         while (!head && pending.length < depth && next <= end) {
-          final window = first
+          if (track.lead case (final offset, final read) when next == offset) {
+            if (pending.isNotEmpty) break;
+            try {
+              await read;
+            } on Exception {
+              // A failed speculative read is retried by the normal path below.
+            }
+            job.check();
+          }
+          final window = first || opening
               ? 256 * _kib
               : (track.audio ? 512 * _kib : _window);
           var last = min(end, next + window - 1);

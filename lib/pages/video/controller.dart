@@ -141,7 +141,15 @@ class VideoDetailController extends GetxController
   List<String> _btrVideoUrls = const [];
   List<String> _btrAudioUrls = const [];
 
+  NetworkSource get _networkSource => NetworkSource(
+    videoSource: videoUrl!,
+    audioSource: audioUrl,
+    videoUrls: _btrVideoUrls,
+    audioUrls: _btrAudioUrls,
+  );
+
   void _setBtrUrls([VideoItem? video, AudioItem? audio]) {
+    plPlayerController.discardBtr(_btrVideoUrls);
     if (video == null ||
         isFileSource ||
         data.isRestricted ||
@@ -155,6 +163,7 @@ class VideoDetailController extends GetxController
     _btrVideoUrls = video.playUrls.toList();
     _btrAudioUrls = audio?.playUrls.toList() ?? const [];
   }
+
   Duration? defaultST;
   Duration? playedTime;
   String playedTimePos(bool hasParams) {
@@ -765,12 +774,7 @@ class VideoDetailController extends GetxController
               isMp4: entry.mediaType == 1,
               hasDashAudio: entry.hasDashAudio,
             )
-          : NetworkSource(
-              videoSource: videoUrl!,
-              audioSource: audioUrl,
-              videoUrls: _btrVideoUrls,
-              audioUrls: _btrAudioUrls,
-            ),
+          : _networkSource,
       seekTo: seek,
       duration: data.timeLength == null
           ? null
@@ -1016,6 +1020,16 @@ class VideoDetailController extends GetxController
         currentAudioQa = null;
       }
       _setBtrUrls(firstVideo, firstAudio);
+      if (PlatformUtils.isDesktop &&
+          !autoPlay &&
+          !preInitPlayer &&
+          _btrVideoUrls.isNotEmpty &&
+          !isClosed) {
+        plPlayerController.prepareBtr(
+          _networkSource,
+          defaultST ?? playedTime ?? Duration.zero,
+        );
+      }
       await initPlayerIfNeeded(autoFullScreenFlag);
     } else {
       _autoPlay.value = false;
@@ -1295,6 +1309,7 @@ class VideoDetailController extends GetxController
 
   @override
   void onClose() {
+    plPlayerController.discardBtr(_btrVideoUrls);
     cid.close();
     if (isFileSource) {
       cacheLocalProgress();

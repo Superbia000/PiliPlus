@@ -1,5 +1,5 @@
-import 'dart:async' show Completer, StreamSubscription, Timer;
-import 'dart:convert' show ascii, utf8;
+import 'dart:async' show Completer, StreamSubscription, Timer, unawaited;
+import 'dart:convert' show ascii, jsonEncode, utf8;
 import 'dart:io' show Platform;
 import 'dart:math' show max, min;
 import 'dart:ui' as ui;
@@ -18,6 +18,7 @@ import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/models_new/video/video_shot/data.dart';
 import 'package:PiliPlus/pages/danmaku/danmaku_model.dart';
 import 'package:PiliPlus/pages/sponsor_block/block_mixin.dart';
+import 'package:PiliPlus/plugin/pl_player/btr/config.dart';
 import 'package:PiliPlus/plugin/pl_player/btr/preferences.dart';
 import 'package:PiliPlus/plugin/pl_player/btr/session.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
@@ -698,6 +699,54 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   BtrSession? btr;
+  (List<String>, String, Future<BtrSession?>)? _standby;
+  Timer? _expiry;
+
+  Future<BtrSession?> _openBtr(
+    NetworkSource source,
+    BtrConfig config,
+    Duration position,
+  ) async {
+    try {
+      final session = await BtrSession.open(
+        config: config,
+        video: source.videoSource,
+        audio: source.audioSource,
+        videoUrls: source.videoUrls,
+        audioUrls: source.audioUrls,
+        userAgent: BrowserUa.pc,
+        referer: HttpString.baseUrl,
+      );
+      session?.prepare(audioOnly: onlyPlayAudio.value, position: position);
+      return session;
+    } catch (error) {
+      if (kDebugMode) debugPrint('BTR unavailable: ${error.runtimeType}');
+      return null;
+    }
+  }
+
+  void discardBtr([List<String>? urls]) {
+    final pending = _standby;
+    if (pending == null || (urls != null && !identical(pending.$1, urls))) {
+      return;
+    }
+    _expiry?.cancel();
+    _standby = null;
+    unawaited(pending.$3.then((session) => session?.close()));
+  }
+
+  void prepareBtr(NetworkSource source, Duration position) {
+    discardBtr();
+    final config = BtrPrefs.read();
+    if (!config.enabled) return;
+    _standby = (
+      source.videoUrls,
+      jsonEncode(config.toJson()),
+      _openBtr(source, config, position),
+    );
+    _expiry = Timer(const Duration(seconds: 30), discardBtr);
+  }
+
   Duration _btrPosition = Duration.zero;
   bool _btrPlay = false;
   int _sourceGeneration = 0;
@@ -968,22 +1017,20 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (!isLive &&
         dataSource is NetworkSource &&
         dataSource.videoUrls.isNotEmpty) {
-      BtrSession? session;
-      try {
-        final config = BtrPrefs.read();
-        if (config.enabled) {
-          session = await BtrSession.open(
-            config: config,
-            video: video,
-            audio: audioSource,
-            videoUrls: dataSource.videoUrls,
-            audioUrls: dataSource.audioUrls,
-            userAgent: BrowserUa.pc,
-            referer: HttpString.baseUrl,
-          );
-        }
-      } catch (error) {
-        if (kDebugMode) debugPrint('BTR unavailable: ${error.runtimeType}');
+      final config = BtrPrefs.read();
+      final pending = _standby;
+      final BtrSession? session;
+      if (pending != null &&
+          identical(pending.$1, dataSource.videoUrls) &&
+          pending.$2 == jsonEncode(config.toJson())) {
+        _expiry?.cancel();
+        _standby = null;
+        session = await pending.$3;
+      } else {
+        discardBtr();
+        session = config.enabled
+            ? await _openBtr(dataSource, config, seekTo ?? Duration.zero)
+            : null;
       }
       if (_playerCount == 0 || generation != _sourceGeneration) {
         session?.close();
@@ -1014,7 +1061,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     video = mediaUrl(video, audioSource);
     // Local range reads can include a size probe and a 25 s repair window.
     // Keep this option scoped to this media, never to live or direct playback.
-    final options = btr == null ? extras : {...extras, 'network-timeout': '40'};
+    final options = btr == null
+        ? extras
+        : {
+            ...extras,
+            'network-timeout': '40',
+            // DASH MP4 headers already declare the streams. Probe only if missing.
+            if (Uri.tryParse(dataSource.videoSource)?.path.endsWith('.m4s') ==
+                true)
+              'demuxer-lavf-probe-info': 'nostreams',
+          };
     if (btr case final session?) {
       DateTime? lastRetry;
       var recovering = false;
@@ -1786,6 +1842,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   void onCloseAll() {
+    discardBtr();
     _isCloseAll = true;
     if (PlatformUtils.isDesktop) exitDesktopFullScreen();
     dispose();

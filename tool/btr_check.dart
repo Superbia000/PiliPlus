@@ -240,6 +240,62 @@ Future<void> verify(Origin origin, HttpClient client) async {
   }
   print('PASS 預設關閉、網域限制與音訊開關');
 
+  final indexed = await open(const BtrConfig(enabled: true, connections: 12));
+  if (indexed == null) throw StateError('無法開啟索引測試');
+  try {
+    for (final path in [videoPath, audioPath]) {
+      final wide = path == audioPath;
+      final header = wide ? 40 : 32;
+      final bytes = ByteData.sublistView(origin.media[path]!);
+      bytes
+        ..setUint32(0, header + 24)
+        ..setUint32(4, 0x73696478)
+        ..setUint8(8, wide ? 1 : 0)
+        ..setUint32(16, 1000)
+        ..setUint16(header - 2, 2)
+        ..setUint32(header, 100000)
+        ..setUint32(header + 4, 5000)
+        ..setUint32(header + 12, 1000000)
+        ..setUint32(header + 16, 5000);
+      if (wide) {
+        bytes
+          ..setUint64(20, 0)
+          ..setUint64(28, 100000 - header - 24);
+      } else {
+        bytes
+          ..setUint32(20, 0)
+          ..setUint32(24, 100000 - header - 24);
+      }
+    }
+    indexed.prepare(audioOnly: false, position: const Duration(seconds: 5));
+    for (
+      var i = 0;
+      i < 300 &&
+          !origin.requests.any((r) => r.path == audioPath && r.start == 200000);
+      i++
+    ) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    for (final path in [videoPath, audioPath]) {
+      final url = path == videoPath ? indexed.video : indexed.audio!;
+      await request(client, url, method: 'HEAD');
+      final result = await request(client, url, range: 'bytes=200000-270000');
+      expectBytes(result, origin.media[path]!, 200000, 270000, '索引續播');
+      check(
+        origin.requests.any(
+          (r) => r.path == path && r.start == 200000 && r.end != 270000,
+        ),
+        '沒有預讀續播位置',
+      );
+    }
+    check(indexed.cacheHits >= 2, '未共用續播資料');
+    print('PASS 音畫索引與續播資料共用');
+  } finally {
+    indexed.close();
+    origin.peak = 0;
+    origin.requests.clear();
+  }
+
   final parallel = await open(const BtrConfig(enabled: true, connections: 12));
   if (parallel == null) throw StateError('無法開啟預讀');
   try {
@@ -250,8 +306,14 @@ Future<void> verify(Origin origin, HttpClient client) async {
     ]);
     check(replies.first.contentLength == size, '並行查詢長度錯誤');
     expectBytes(replies.last, origin.media[videoPath]!, 0, size - 1, '跨窗預讀');
-    final probes = origin.requests.skip(before).where((r) => r.end == 0);
-    check(probes.length <= 8, '同時讀取時重複探測大小');
+    final reads = origin.requests.skip(before);
+    final prefix = reads.where((r) => r.start == 0);
+    check(
+      prefix.isNotEmpty &&
+          prefix.length <= 6 &&
+          prefix.every((r) => r.end == 65535),
+      '首批資料沒有共用檔頭或額外探測大小',
+    );
     print('PASS 同時查詢與跨窗預讀，逐位元組一致');
   } finally {
     parallel.close();
