@@ -91,15 +91,19 @@ class BtrSession {
     if (_audio case final audio?) _prime(audio, position).ignore();
   }
 
+  final _priming = <_Job>{};
+
   Future<void> _prime(_Track track, Duration position) async {
-    final total = await _pool.size(track, position: position);
-    if (_closed) return;
-    final start = track.segmentStart(position);
-    if (start == null || start < _prefixSize || start >= total) return;
-    if (position > Duration.zero) track.resumeOffset = start;
     final job = _Job();
+    _priming.add(job);
     _pool.jobs.add(job);
     try {
+      final total = await _pool.size(track, position: position);
+      if (_closed || job.stopped) return;
+      final start = track.segmentStart(position);
+      if (start == null || start < _prefixSize || start >= total) return;
+      if (position > Duration.zero) track.resumeOffset = start;
+
       Future<void> fill(int from, int to) async {
         await _read(track, from, to, job, true);
       }
@@ -123,6 +127,7 @@ class BtrSession {
         if (last > end) await fill(end + 1, last);
       }
     } finally {
+      _priming.remove(job);
       _pool.jobs.remove(job);
       job.stop();
     }
@@ -162,6 +167,11 @@ class BtrSession {
 
   void seek() {
     cancelComparison();
+    // Release only the old startup reader. An active player may still
+    // share the same transfer, or seek within its buffered data.
+    for (final job in _priming) {
+      job.stop();
+    }
     _seekAt = _pool.now;
     _video.seeking = true;
     _audio?.seeking = true;

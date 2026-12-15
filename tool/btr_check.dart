@@ -353,6 +353,23 @@ Future<void> verify(Origin origin, HttpClient client) async {
     origin.requests.clear();
   }
 
+  final interrupted = (await open(config, native: true))!;
+  try {
+    interrupted.prepare(audioOnly: false, position: const Duration(seconds: 5));
+    interrupted.seek();
+    await request(client, interrupted.video, method: 'HEAD');
+    await request(client, interrupted.audio!, method: 'HEAD');
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    check(
+      origin.requests.every((r) => r.start < 65536),
+      '跳轉後仍下載原位置的音畫片段',
+    );
+    print('PASS 跳轉時取消未完成的原位置讀取');
+  } finally {
+    interrupted.close();
+    origin.requests.clear();
+  }
+
   // The fixture still has a complete flat index. A larger index must
   // be extended at the exact boundary without re-reading the first bytes.
   for (final large in [false, true]) {
