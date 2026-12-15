@@ -309,9 +309,12 @@ class BtrSession {
       final size = await _pool.size(track);
       job.check();
       if (track.prefix case final prefix?) {
-        track.prefix = null;
-        _cache[(track.audio, 0, prefix.length - 1)] = prefix;
-        _cached += prefix.length;
+        // Keep the same header available for later seeks after cache eviction.
+        final key = (track.audio, 0, prefix.length - 1);
+        if (!_cache.containsKey(key)) {
+          _cache[key] = prefix;
+          _cached += prefix.length;
+        }
       }
       int start = 0;
       int end = size - 1;
