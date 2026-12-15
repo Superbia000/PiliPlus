@@ -408,26 +408,31 @@ Future<void> verify(Origin origin, HttpClient client) async {
       origin.requests.clear();
     }
   }
-  final jump = (await open(BtrConfig(enabled: true), native: true))!;
-  try {
-    await request(client, jump.video, method: 'HEAD');
-    jump.playback(bufferedSeconds: 12, playing: true, buffering: false);
-    jump.seek();
-    const target = 1024 * 1024 + 37;
-    final result = await request(client, jump.video, range: 'bytes=$target-');
-    expectBytes(result, origin.media[videoPath]!, target, size - 1, '跳轉分段交付');
-    final reads = origin.requests.where((r) => r.start >= target).toList()
-      ..sort((a, b) => a.start.compareTo(b.start));
-    var next = target;
-    for (final read in reads) {
-      check(read.start == next, '跳轉分段重複或中間缺漏');
-      next = read.end + 1;
+  for (final indexedSeek in [true, false]) {
+    final bytes = ByteData.sublistView(origin.media[videoPath]!);
+    if (indexedSeek) bytes.setUint32(44, 4 * 1024 * 1024);
+    final jump = (await open(BtrConfig(enabled: true), native: true))!;
+    try {
+      await request(client, jump.video, method: 'HEAD');
+      jump.playback(bufferedSeconds: 12, playing: true, buffering: false);
+      jump.seek();
+      final target = indexedSeek ? 200000 : 1024 * 1024 + 37;
+      final result = await request(client, jump.video, range: 'bytes=$target-');
+      expectBytes(result, origin.media[videoPath]!, target, size - 1, '跳轉分段交付');
+      final reads = origin.requests.where((r) => r.start >= target).toList()
+        ..sort((a, b) => a.start.compareTo(b.start));
+      var next = target;
+      for (final read in reads) {
+        check(read.start == next, '跳轉分段重複或中間缺漏');
+        next = read.end + 1;
+      }
+      check(next == size, '未完整交付跳轉後的資料');
+      print('PASS 跳轉資料完整且沒有重複下載 (indexed=$indexedSeek)');
+    } finally {
+      bytes.setUint32(44, 1000000);
+      jump.close();
+      origin.requests.clear();
     }
-    check(next == size, '未完整交付跳轉後的資料');
-    print('PASS 跳轉資料完整且沒有重複下載');
-  } finally {
-    jump.close();
-    origin.requests.clear();
   }
   final custom = (await open(
     BtrConfig(enabled: true, hosts: [defaultHosts.first]),

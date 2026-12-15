@@ -336,6 +336,9 @@ class BtrSession {
       // media offset. The header socket can remain writable indefinitely.
       // Only a valid replacement stream may retire it, never HEAD or 416.
       final landing = track.seeking && start >= _prefixSize && end == size - 1;
+      final seekEnd = landing && !track.audio
+          ? start + min(6 * _mib, track.seekBytes(start))
+          : start;
       if (!head) {
         if (track.seeking) {
           for (final reader in track.readers.toList()) {
@@ -382,8 +385,12 @@ class BtrSession {
             start == track.resumeOffset &&
             track.segmentBytes <= 512 * _kib &&
             cursor < start + _mib;
-        // Do not refill the five-way burst once the first group is queued.
-        final depth = seekingVideo && _playing && _pool.limit >= 12 && first
+        // Only replenish the first burst within the requested index entry.
+        final depth =
+            seekingVideo &&
+                _playing &&
+                _pool.limit >= 12 &&
+                (first || next < seekEnd)
             ? 5
             : (first && !landing) ||
                   seekingVideo ||
@@ -396,6 +403,7 @@ class BtrSession {
             ? 1
             : 2;
         while (!head && pending.length < depth && next <= end) {
+          if (!first && depth == 5 && next >= seekEnd) break;
           final window = track.audio
               ? 128 * _kib
               : seekingVideo

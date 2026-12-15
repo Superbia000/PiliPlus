@@ -34,6 +34,19 @@ class _Track {
     final bytes = prefix;
     if (bytes == null) return null;
     if (position <= Duration.zero) return bytes.length;
+    final segment = _segment(bytes, position: position);
+    if (segment == null) return null;
+    segmentBytes = segment.$2;
+    return segment.$1;
+  }
+
+  int seekBytes(int start) {
+    final bytes = prefix;
+    if (bytes == null) return 0;
+    return _segment(bytes, start: start)?.$2 ?? 0;
+  }
+
+  (int, int)? _segment(Uint8List bytes, {Duration? position, int? start}) {
     final data = ByteData.sublistView(bytes);
     var box = 0;
     while (box + 8 <= bytes.length) {
@@ -61,7 +74,7 @@ class _Track {
           : data.getUint64(box + 28);
       if (time < 0 || gap < 0 || gap > total! - end) return null;
       var offset = end + gap;
-      final target = position.inMilliseconds * scale ~/ 1000;
+      final target = (position?.inMilliseconds ?? 0) * scale ~/ 1000;
       var previousSize = 0;
       for (var i = 0; i < count; i++, entry += 12) {
         final size = data.getUint32(entry);
@@ -72,16 +85,18 @@ class _Track {
             duration == 0) {
           return null;
         }
-        if (target < time + duration) {
-          segmentBytes = size;
+        if (start != null) {
+          if (start < offset) return null;
+          if (start < offset + size) return (start, offset + size - start);
+        } else if (target < time + duration) {
           // mpv aligns audio to the preceding video keyframe. Include the
           // previous audio fragment within the same 128 KiB warm-up budget.
           if (audio &&
               previousSize > 0 &&
               offset - previousSize >= _prefixSize) {
-            return offset - min(previousSize, 80 * _kib);
+            return (offset - min(previousSize, 80 * _kib), size);
           }
-          return offset;
+          return (offset, size);
         }
         previousSize = size;
         time += duration;
@@ -479,7 +494,6 @@ class _Pool {
     final winner = Completer<Uint8List>();
     var pending = 0;
     var got = 0;
-    final begin = now;
     Future<void> run(Uri url, bool backup) async {
       pending++;
       try {
@@ -522,7 +536,9 @@ class _Pool {
         // A busy decoder can delay the first network callback. Give the
         // signed route time to respond before opening a duplicate range.
         Duration(
-          milliseconds: native && !probe
+          milliseconds: probe
+              ? min(350, delay)
+              : native
               ? 1200
               : landing
               ? min(325, delay)
@@ -530,12 +546,9 @@ class _Pool {
         ),
         () {
           if (race.stopped || winner.isCompleted || active >= limit) return;
-          final due = landing ? 650 : delay * 2;
-          if (got == 0 ||
-              (!probe &&
-                  !native &&
-                  start != track.resumeOffset &&
-                  (end - start + 1) * (now - begin) / got > due)) {
+          // A partial response can resume at its verified offset in _piece.
+          // Racing it now would fetch the already delivered prefix again.
+          if (got == 0) {
             unawaited(run(urls[1], true));
           }
         },
