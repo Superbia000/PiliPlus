@@ -899,7 +899,11 @@ class VideoDetailController extends GetxController
       preferCodecs = isWiFi ? Pref.preferCodecs : Pref.preferCodecsCellular;
     }
 
-    final result = await _getVideoUrl(VideoQuality.hdrVivid.code);
+    final request = _getVideoUrl(VideoQuality.hdrVivid.code);
+    if (Platform.isWindows && autoPlay && !fromReset) {
+      plPlayerController.preparePlaybackEngine();
+    }
+    final result = await request;
 
     if (result case Success(:final response)) {
       _setBtrUrls();

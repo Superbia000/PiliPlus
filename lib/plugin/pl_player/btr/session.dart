@@ -382,9 +382,11 @@ class BtrSession {
             start == track.resumeOffset &&
             track.segmentBytes <= 512 * _kib &&
             cursor < start + _mib;
-        final depth = seekingVideo && _playing && _pool.limit >= 12
+        // Do not refill the five-way burst once the first group is queued.
+        final depth = seekingVideo && _playing && _pool.limit >= 12 && first
             ? 5
             : (first && !landing) ||
+                  seekingVideo ||
                   resuming ||
                   opening ||
                   track.audio ||

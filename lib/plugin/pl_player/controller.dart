@@ -923,8 +923,23 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
   }
 
-  Future<Player> _initPlayer() async {
-    assert(_videoPlayerController == null);
+  Future<Player>? _openingEngine;
+
+  // Start mpv while the play request is in flight. No URL is passed here.
+  void preparePlaybackEngine() {
+    if (_playerCount == 0 ||
+        _videoPlayerController != null ||
+        _openingEngine != null ||
+        _sourceChange != null ||
+        !BtrPrefs.read().enabled) {
+      return;
+    }
+    final opening = _openingEngine = _createEngine();
+    // The normal initialization path awaits this same future and handles errors.
+    opening.ignore();
+  }
+
+  Future<Player> _createEngine() {
     final opt = {
       'video-sync': Pref.videoSync,
       if (Platform.isAndroid) 'ao': Pref.audioOutput,
@@ -934,12 +949,19 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       opt['autosync'] = autosync;
     }
 
-    final player = await Player.create(
+    return Player.create(
       configuration: PlayerConfiguration(
         logLevel: kDebugMode ? .warn : .error,
         options: opt,
       ),
     );
+  }
+
+  Future<Player> _initPlayer() async {
+    assert(_videoPlayerController == null);
+    final opening = _openingEngine;
+    _openingEngine = null;
+    final player = await (opening ?? _createEngine());
 
     // >100% 的音量走 af 增益+限幅，避免直接放大 mpv volume 导致削波
     await setVolumeCapped(
@@ -1076,6 +1098,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         : {
             ...extras,
             'network-timeout': '40',
+            // BTR already has queued ranges outside mpv's own buffer.
+            // Keep explicit user settings and direct playback unchanged.
+            if (Platform.isWindows &&
+                !GStorage.setting.containsKey(SettingBoxKey.bufferSec)) ...{
+              'cache-secs': (6 * _playbackSpeed.value).toStringAsFixed(3),
+              'demuxer-hysteresis-secs': (4 * _playbackSpeed.value)
+                  .toStringAsFixed(3),
+            },
             // DASH MP4 headers already declare the streams. Probe only if missing.
             if (Uri.tryParse(dataSource.videoSource)?.path.endsWith('.m4s') ==
                 true)
@@ -1871,6 +1901,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
     _playerCount = 0;
     _sourceGeneration++;
+    _openingEngine?.then((player) => player.dispose()).ignore();
+    _openingEngine = null;
+    discardBtr();
     btr?.close();
     btr = null;
     if (removeSafeArea) {
