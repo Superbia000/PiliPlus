@@ -709,6 +709,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   ) async {
     try {
       final session = await BtrSession.open(
+        background: Platform.isWindows && config.independent,
         config: config,
         video: source.videoSource,
         audio: source.audioSource,
@@ -1111,6 +1112,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         height: scale < 1 ? (height! * scale).round() : null,
       );
     }
+    final cacheSeconds = fit8k && btr?.independent == true
+        ? 3
+        : is8k
+        ? 4
+        : 6;
+    final refillSeconds = cacheSeconds - (is8k ? 1 : 2);
     final options = btr == null
         ? extras
         : {
@@ -1129,9 +1136,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             // Keep explicit user settings and direct playback unchanged.
             if (Platform.isWindows &&
                 !GStorage.setting.containsKey(SettingBoxKey.bufferSec)) ...{
-              'cache-secs': ((is8k ? 4 : 6) * _playbackSpeed.value)
+              'cache-secs': (cacheSeconds * _playbackSpeed.value)
                   .toStringAsFixed(3),
-              'demuxer-hysteresis-secs': ((is8k ? 3 : 4) * _playbackSpeed.value)
+              'demuxer-hysteresis-secs': (refillSeconds * _playbackSpeed.value)
                   .toStringAsFixed(3),
             },
             // DASH MP4 headers already declare the streams. Probe only if missing.
@@ -1155,8 +1162,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         _sourceChange = change.future;
         final now = DateTime.now();
         final retry =
-            lastRetry == null ||
-            now.difference(lastRetry!) >= const Duration(minutes: 1);
+            !session.closed &&
+            (lastRetry == null ||
+                now.difference(lastRetry!) >= const Duration(minutes: 1));
         try {
           if (retry) {
             lastRetry = now;

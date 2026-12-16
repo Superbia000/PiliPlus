@@ -57,6 +57,7 @@ class BtrConfig {
     this.audio = true,
     this.preferD3d11 = false,
     this.fit8k = false,
+    this.independent = false,
   });
 
   final bool enabled;
@@ -66,6 +67,7 @@ class BtrConfig {
   final bool audio;
   final bool preferD3d11;
   final bool fit8k;
+  final bool independent;
 
   factory BtrConfig.fromJson(Map map) {
     final raw = map['hosts'];
@@ -78,6 +80,7 @@ class BtrConfig {
       audio: map['audio'] != false,
       preferD3d11: map['preferD3d11'] == true && map['fit8k'] != true,
       fit8k: map['fit8k'] == true,
+      independent: map['independent'] == true,
       connections: count is int && const [4, 8, 16, 32, 64, 128].contains(count)
           ? count
           : 0,
@@ -95,6 +98,7 @@ class BtrConfig {
     'audio': audio,
     'preferD3d11': preferD3d11,
     'fit8k': fit8k,
+    'independent': independent,
     'hosts': hosts,
     'wide': wide,
   };

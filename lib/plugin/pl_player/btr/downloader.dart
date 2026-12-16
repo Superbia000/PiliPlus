@@ -185,6 +185,8 @@ class _Transfer extends _Job {
 
 class _Node {
   double speed = 0;
+  int firstByteMs = 0;
+  int deliveredAt = -1;
   int inFlight = 0;
   int last = 0;
   int misses = 0;
@@ -193,8 +195,13 @@ class _Node {
 }
 
 class _Pool {
-  _Pool(this.config, this.userAgent, this.referer, {this.onBytes})
-    : limit = config.connections == 0 ? 16 : config.connections {
+  _Pool(
+    this.config,
+    this.userAgent,
+    this.referer, {
+    this.onBytes,
+    this.independent = false,
+  }) : limit = config.connections == 0 ? 16 : config.connections {
     client
       ..autoUncompress = false
       ..connectionTimeout = const Duration(milliseconds: 5500)
@@ -202,6 +209,7 @@ class _Pool {
   }
 
   final BtrConfig config;
+  final bool independent;
   final String userAgent;
   final String referer;
   final void Function(int)? onBytes;
@@ -398,8 +406,21 @@ class _Pool {
         ..set(HttpHeaders.acceptEncodingHeader, 'identity')
         ..set(HttpHeaders.userAgentHeader, userAgent)
         ..set(HttpHeaders.refererHeader, referer);
-      final response = await req.close().timeout(
+      final reply = req.close();
+      final response = await reply.timeout(
         Duration(milliseconds: idleMs ?? 5500),
+        onTimeout: () {
+          // A whole batch can be slow. Don't discard every warm connection
+          // unless an alternative has actually delivered during this wait.
+          if (independent &&
+              idleMs != null &&
+              !job.stopped &&
+              _start > 0 &&
+              !nodes.values.any((n) => n != node && n.deliveredAt > begin)) {
+            return reply.timeout(const Duration(milliseconds: 800));
+          }
+          throw TimeoutException('Slow media response');
+        },
       );
       final status = response.statusCode;
       if (status == 412 || status == 429) {
@@ -425,6 +446,7 @@ class _Pool {
       }
       final bytes = Uint8List(length);
       var count = 0;
+      var latency = 0;
       try {
         await for (final chunk in response.timeout(
           Duration(milliseconds: idleMs ?? 4000),
@@ -434,6 +456,7 @@ class _Pool {
           if (count + chunk.length > length)
             throw const HttpException('Oversized range');
           bytes.setRange(count, count + chunk.length, chunk);
+          if (count == 0) latency = max(1, now - begin);
           received += chunk.length;
           if (_rates.isEmpty || now - _rates.last.$1 >= 250) {
             _rates.add((now, received - chunk.length, active >= limit * .8));
@@ -483,6 +506,8 @@ class _Pool {
       final rate = count * 1000 / elapsed;
       node
         ..last = now
+        ..deliveredAt = now
+        ..firstByteMs = latency
         ..misses = 0
         ..bytes += count
         ..speed = node.speed == 0 ? rate : node.speed * .7 + rate * .3;
@@ -551,6 +576,23 @@ class _Pool {
       } finally {
         node.inFlight--;
       }
+    }
+    // A signed index request is already on the preferred origin. Move to
+    // the next route on timeout, without racing duplicate headers.
+    if (independent &&
+        _adaptive &&
+        probe &&
+        urls.first == track.nativeRoute(config.hosts)) {
+      return _attempt(
+        track,
+        urls.first,
+        start,
+        end,
+        parent,
+        true,
+        (_) {},
+        idleMs: 1500,
+      );
     }
     final race = _Job();
     parent.check();
@@ -809,6 +851,34 @@ class _Pool {
     try {
       final urls = _rank(track, startup);
       final length = end - start + 1;
+      // Time to first byte matters more than bulk throughput for the
+      // decoder's initial range. Reuse a proven route, without a probe.
+      if (independent &&
+          _adaptive &&
+          startup &&
+          !track.audio &&
+          _start > 0 &&
+          length <= _prefixSize &&
+          urls.length > 1) {
+        final warm = urls.where((u) {
+          final node = nodes[u.host];
+          return node != null &&
+              node.firstByteMs > 0 &&
+              node.misses == 0 &&
+              now - node.deliveredAt < 15000;
+        }).toList();
+        int cost(Uri u) {
+          final node = nodes[u.host]!;
+          return node.firstByteMs * (1 + node.inFlight);
+        }
+
+        if (warm.isNotEmpty) {
+          final best = warm.reduce((a, b) => cost(a) <= cost(b) ? a : b);
+          urls
+            ..remove(best)
+            ..insert(0, best);
+        }
+      }
       // Keep the indexed first read on the connection that returned this
       // track's header. Don't wait for a new handshake for every 64 KiB.
       if (startup && start == track.resumeOffset && length <= 512 * _kib) {

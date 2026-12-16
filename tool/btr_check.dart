@@ -222,6 +222,12 @@ void expectBytes(
 
 Future<void> verify(Origin origin, HttpClient client) async {
   check(
+    !BtrConfig.fromJson(const {}).independent &&
+        BtrConfig.fromJson(const BtrConfig(independent: true).toJson())
+            .independent,
+    '背景下載應預設關閉並可儲存',
+  );
+  check(
     !BtrConfig.fromJson(const {}).fit8k &&
         BtrConfig.fromJson(const BtrConfig(fit8k: true).toJson()).fit8k &&
         !BtrConfig.fromJson(const {'fit8k': true, 'preferD3d11': true})
@@ -247,7 +253,9 @@ Future<void> verify(Origin origin, HttpClient client) async {
     BtrConfig settings, {
     String? video,
     bool native = false,
+    bool background = false,
   }) => BtrSession.open(
+    background: background,
     config: settings,
     video: video ?? videoUrl,
     audio: audioUrl,
@@ -263,6 +271,35 @@ Future<void> verify(Origin origin, HttpClient client) async {
   final defaultSession = await open(BtrConfig());
   defaultSession?.close();
   check(defaultSession == null, '加速應預設關閉');
+  final worker = (await open(config, background: true))!;
+  try {
+    final reply = await request(client, worker.video, method: 'POST');
+    check(reply.status == 404 && worker.audio != null, '背景通道未正常啟動');
+    worker.seek();
+    worker.reconnect();
+    var rejected = false;
+    try {
+      await worker.compare().timeout(const Duration(seconds: 2));
+    } on StateError {
+      rejected = true;
+    }
+    check(rejected && !worker.closed, '背景通道未回傳比較結果');
+  } finally {
+    worker.close();
+    worker.close();
+  }
+  final address = Uri.parse(worker.video);
+  for (var attempt = 0; attempt < 40; attempt++) {
+    try {
+      final socket = await Socket.connect(address.host, address.port);
+      socket.destroy();
+    } on SocketException {
+      break;
+    }
+    check(attempt < 39, '關閉後背景通道仍在監聽');
+    await Future<void>.delayed(const Duration(milliseconds: 25));
+  }
+  print('PASS 獨立背景下載啟動、控制、錯誤回報及退出');
   check(
     defaultHosts.length == 12 && defaultHosts.toSet().length == 12,
     '預設應有 12 個不同的節點',

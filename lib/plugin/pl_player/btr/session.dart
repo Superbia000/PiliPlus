@@ -2,6 +2,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -9,21 +10,32 @@ import 'config.dart';
 
 part 'downloader.dart';
 
-class BtrSession {
-  BtrSession._(this._server, this._pool, this._video, this._audio) {
-    final random = Random.secure();
-    final token = List.generate(
-      16,
-      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
-    ).join();
-    final root = 'http://127.0.0.1:${_server.port}/$token';
-    video = '$root/video.m4s';
-    audio = _audio == null ? null : '$root/audio.m4s';
-    _server.listen(_serve);
-  }
+abstract class BtrSession {
+  bool get independent => this is _WorkerSession;
+  String get video;
+  String? get audio;
+  bool get preferD3d11;
+  bool get fit8k;
+  bool get canCompare;
+  bool get closed;
+  int get cacheHits;
+  String get status;
+  void Function()? onInterrupted;
+  void prepare({required bool audioOnly, required Duration position});
+  void playback({
+    required int bufferedSeconds,
+    required bool playing,
+    required bool buffering,
+  });
+  void seek();
+  void reconnect();
+  void cancelComparison();
+  Future<Map<String, int>> compare();
+  void close();
 
   static Future<BtrSession?> open({
     required BtrConfig config,
+    bool background = false,
     required String video,
     required String? audio,
     required List<String> videoUrls,
@@ -51,10 +63,199 @@ class BtrSession {
     final sound = config.audio && audio != null
         ? track(audio, audioUrls, true)
         : null;
+    final source = (config, userAgent, referer, visual, sound);
+    if (background) return _WorkerSession.start(source);
+    return _LocalSession.create(source);
+  }
+}
+
+// Own the HTTP server, cache, timers and all upstream connections together.
+// Only commands and small status messages cross the isolate boundary.
+typedef _Source = (BtrConfig, String, String, _Track, _Track?);
+
+class _WorkerSession extends BtrSession {
+  _WorkerSession(this.config, this.commands, this.video, this.audio);
+  final BtrConfig config;
+  final SendPort commands;
+  @override
+  final String video;
+  @override
+  final String? audio;
+  @override
+  bool get fit8k => config.fit8k;
+  @override
+  bool get preferD3d11 => config.preferD3d11;
+  @override
+  String status = '正在连接';
+  @override
+  bool canCompare = false;
+  @override
+  int cacheHits = 0;
+  @override
+  bool closed = false;
+  Completer<Map<String, int>>? _comparison;
+
+  static Future<_WorkerSession?> start(_Source source) async {
+    final events = ReceivePort();
+    final ready = Completer<_WorkerSession?>();
+    _WorkerSession? session;
+    events.listen((message) {
+      if (message == null) {
+        events.close();
+        if (!ready.isCompleted) ready.complete(null);
+        final current = session;
+        if (current != null && !current.closed) {
+          current.close();
+          current.onInterrupted?.call();
+        }
+        return;
+      }
+      if (message case (SendPort port, String video, String? audio)) {
+        session = _WorkerSession(source.$1, port, video, audio);
+        ready.complete(session);
+        return;
+      }
+      final current = session;
+      if (current == null || current.closed) return;
+      switch (message) {
+        case (String text, bool enabled, int hits):
+          current
+            ..status = text
+            ..canCompare = enabled
+            ..cacheHits = hits;
+        case 'interrupted':
+          current.onInterrupted?.call();
+        case Map<String, int> result:
+          current._comparison?.complete(result);
+          current._comparison = null;
+        case StateError error:
+          current._comparison?.completeError(error);
+          current._comparison = null;
+      }
+    });
+    try {
+      await Isolate.spawn(
+        _serveMedia,
+        (events.sendPort, source),
+        onExit: events.sendPort,
+        debugName: 'BTR',
+      );
+    } catch (_) {
+      events.close();
+      rethrow;
+    }
+    return ready.future;
+  }
+
+  static Future<void> _serveMedia((SendPort, _Source) input) async {
+    final (events, source) = input;
+    final _LocalSession session;
+    try {
+      session = await _LocalSession.create(source, independent: true);
+    } on SocketException {
+      // The exit notification releases the caller to open the original URL.
+      return;
+    }
+    final requests = ReceivePort();
+    session.onInterrupted = () => events.send('interrupted');
+    events.send((requests.sendPort, session.video, session.audio));
+    void update() =>
+        events.send((session.status, session.canCompare, session.cacheHits));
+    final timer = Timer.periodic(const Duration(seconds: 1), (_) => update());
+    try {
+      await for (final command in requests) {
+        switch (command) {
+          case (bool audioOnly, Duration position):
+            session.prepare(audioOnly: audioOnly, position: position);
+          case (int seconds, bool playing, bool buffering):
+            session.playback(
+              bufferedSeconds: seconds,
+              playing: playing,
+              buffering: buffering,
+            );
+          case 'seek':
+            session.seek();
+          case 'reconnect':
+            session.reconnect();
+          case 'compare':
+            unawaited(
+              session.compare().then<void>(
+                events.send,
+                onError: (Object error) =>
+                    events.send(StateError(error.toString())),
+              ),
+            );
+          case 'cancel':
+            session.cancelComparison();
+          case 'close':
+            return;
+        }
+      }
+    } finally {
+      timer.cancel();
+      requests.close();
+      session.close();
+    }
+  }
+
+  @override
+  void prepare({required bool audioOnly, required Duration position}) =>
+      commands.send((audioOnly, position));
+  @override
+  void playback({
+    required int bufferedSeconds,
+    required bool playing,
+    required bool buffering,
+  }) => commands.send((bufferedSeconds, playing, buffering));
+  @override
+  void seek() => commands.send('seek');
+  @override
+  void reconnect() => commands.send('reconnect');
+  @override
+  void cancelComparison() => commands.send('cancel');
+  @override
+  Future<Map<String, int>> compare() {
+    if (closed || _comparison != null) throw StateError('当前无法比较');
+    final result = _comparison = Completer<Map<String, int>>();
+    commands.send('compare');
+    return result.future;
+  }
+
+  @override
+  void close() {
+    if (closed) return;
+    closed = true;
+    canCompare = false;
+    _comparison?.completeError(StateError('比较已停止'));
+    _comparison = null;
+    commands.send('close');
+  }
+}
+
+class _LocalSession extends BtrSession {
+  @override
+  bool get closed => _closed;
+  _LocalSession._(this._server, this._pool, this._video, this._audio) {
+    final random = Random.secure();
+    final token = List.generate(
+      16,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+    final root = 'http://127.0.0.1:${_server.port}/$token';
+    video = '$root/video.m4s';
+    audio = _audio == null ? null : '$root/audio.m4s';
+    _server.listen(_serve);
+  }
+
+  static Future<_LocalSession> create(
+    _Source source, {
+    bool independent = false,
+  }) async {
+    final (config, userAgent, referer, visual, sound) = source;
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    return BtrSession._(
+    return _LocalSession._(
       server,
-      _Pool(config, userAgent, referer),
+      _Pool(config, userAgent, referer, independent: independent),
       visual,
       sound,
     );
@@ -62,23 +263,27 @@ class BtrSession {
 
   final HttpServer _server;
   final _Pool _pool;
+  @override
   bool get preferD3d11 => _pool.config.preferD3d11;
+  @override
   bool get fit8k => _pool.config.fit8k;
   final _Track _video;
   final _Track? _audio;
+  @override
   late final String video;
+  @override
   late final String? audio;
   final _cache = LinkedHashMap<(bool, int, int), Uint8List>();
   final _loading = <(bool, int, int), _Transfer>{};
   int _cached = 0;
   int _buffered = 0;
+  @override
   int cacheHits = 0;
   bool _closed = false;
   bool _playing = false;
   bool _buffering = false;
   int _delivered = 0;
   int _fallbacks = 0;
-  void Function()? onInterrupted;
   int? _seekAt;
   final _seeks = <int>[];
   (int, Uint8List)? _sample;
@@ -88,6 +293,7 @@ class BtrSession {
 
   // mpv opens EDL tracks in sequence. Fetch both headers and the
   // beginning of the selected segments without waiting for a second seek.
+  @override
   void prepare({required bool audioOnly, required Duration position}) {
     if (!audioOnly) _prime(_video, position).ignore();
     if (_audio case final audio?) _prime(audio, position).ignore();
@@ -114,7 +320,7 @@ class BtrSession {
       // Stream one ordered response on the connection used for the index.
       // Independent tail requests can finish before the second slice and
       // leave the decoder blocked despite having most of the data locally.
-      if (!track.audio &&
+      if ((!track.audio || _pool.independent) &&
           start == track.resumeOffset &&
           end - start + 1 > _prefixSize) {
         track.resumeSlices = List.generate(
@@ -141,6 +347,7 @@ class BtrSession {
     }
   }
 
+  @override
   String get status {
     final nodes = _pool.nodes.entries.where((e) => e.value.bytes > 0).toList()
       ..sort((a, b) => b.value.bytes.compareTo(a.value.bytes));
@@ -161,6 +368,7 @@ class BtrSession {
         '${_comparison.isEmpty ? '' : '\n$_comparison'}';
   }
 
+  @override
   void playback({
     required int bufferedSeconds,
     required bool playing,
@@ -173,6 +381,7 @@ class BtrSession {
     if (playing || buffering) _pool.playback(bufferedSeconds, buffering);
   }
 
+  @override
   void seek() {
     cancelComparison();
     // Release only the old startup reader. An active player may still
@@ -186,6 +395,7 @@ class BtrSession {
     _pool.startup();
   }
 
+  @override
   void reconnect() {
     for (final track in [_video, ?_audio]) {
       track.failures = 0;
@@ -196,6 +406,7 @@ class BtrSession {
     seek();
   }
 
+  @override
   void close() {
     if (_closed) return;
     _closed = true;
@@ -525,9 +736,11 @@ class BtrSession {
     }
   }
 
+  @override
   bool get canCompare =>
       !_closed && !_playing && !_buffering && _sample != null && _trial == null;
 
+  @override
   void cancelComparison() {
     _comparisonId++;
     _trial?.close();
@@ -535,6 +748,7 @@ class BtrSession {
     _comparison = '';
   }
 
+  @override
   Future<Map<String, int>> compare() async {
     if (!canCompare) throw StateError('请先播放视频，再暂停比较');
     final token = ++_comparisonId;

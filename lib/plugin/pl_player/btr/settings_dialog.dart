@@ -40,6 +40,7 @@ class _BtrSettingsDialogState extends State<_BtrSettingsDialog> {
   late var _audio = _original.audio;
   late var _preferD3d11 = _original.preferD3d11;
   late var _fit8k = _original.fit8k;
+  late var _independent = _original.independent;
   late var _count = _original.connections;
   late var _hosts = _original.hosts.toList();
   late var _wide = _original.wide;
@@ -61,6 +62,7 @@ class _BtrSettingsDialogState extends State<_BtrSettingsDialog> {
       _audio != _original.audio ||
       _preferD3d11 != _original.preferD3d11 ||
       _fit8k != _original.fit8k ||
+      _independent != _original.independent ||
       _count != _original.connections ||
       _wide != _original.wide ||
       !listEquals(_hosts, _original.hosts);
@@ -159,6 +161,7 @@ class _BtrSettingsDialogState extends State<_BtrSettingsDialog> {
           audio: _audio,
           preferD3d11: _preferD3d11,
           fit8k: _fit8k,
+          independent: _independent,
         ),
       );
       if (mounted) Navigator.of(context).pop(true);
@@ -199,6 +202,13 @@ class _BtrSettingsDialogState extends State<_BtrSettingsDialog> {
               onChanged: (value) => setState(() => _audio = value),
             ),
             if (defaultTargetPlatform == TargetPlatform.windows) ...[
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('独立下载（实验性）'),
+                subtitle: const Text('由后台单独处理视频分段和换线，下次打开视频时生效。'),
+                value: _independent,
+                onChanged: (value) => setState(() => _independent = value),
+              ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('8K 软件解码并适配屏幕'),
@@ -361,6 +371,7 @@ class _BtrSettingsDialogState extends State<_BtrSettingsDialog> {
                   _audio = defaults.audio;
                   _preferD3d11 = defaults.preferD3d11;
                   _fit8k = defaults.fit8k;
+                  _independent = defaults.independent;
                   _count = defaults.connections;
                   _hosts = defaults.hosts.toList();
                   _wide = defaults.wide;
