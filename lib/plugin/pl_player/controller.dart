@@ -928,11 +928,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   // Start mpv while the play request is in flight. No URL is passed here.
   void preparePlaybackEngine() {
+    final config = BtrPrefs.read();
+    if (!onlyPlayAudio.value) BtrSession.connect(config);
     if (_playerCount == 0 ||
         _videoPlayerController != null ||
         _openingEngine != null ||
         _sourceChange != null ||
-        !BtrPrefs.read().enabled) {
+        !config.enabled) {
       return;
     }
     final opening = _openingEngine = _createEngine();

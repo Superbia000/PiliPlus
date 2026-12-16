@@ -5,6 +5,8 @@ const _kib = 1024;
 const _mib = 1024 * _kib;
 const _window = 2 * _mib;
 const _prefixSize = 64 * _kib;
+const _seekPrefix = 128 * _kib;
+const _nativeHost = 'upos-hz-mirrorakam.akamaized.net';
 
 bool _media(Uri url) =>
     url.scheme == 'https' &&
@@ -120,7 +122,7 @@ class _Track {
       return null;
     return sources
         .where(
-          (u) => u.host == 'upos-hz-mirrorakam.akamaized.net' && u.port == 443,
+          (u) => u.host == _nativeHost && u.port == 443,
         )
         .firstOrNull;
   }
@@ -161,6 +163,7 @@ class _Track {
 // A player request can outlive a seek or a disconnected socket.
 class _Job {
   bool stopped = false;
+  (int, Completer<Uint8List>)? prefix;
   final Set<void Function()> cancel = {};
 
   void check() {
@@ -184,6 +187,18 @@ class _Transfer extends _Job {
 }
 
 class _Node {
+  // Estimate reusable sockets from fully consumed, persistent responses.
+  // The client can retire a socket earlier, so this is a scheduling hint.
+  final idle = Queue<int>();
+  int warm(int t) {
+    while (idle.isNotEmpty && t - idle.first >= 12000) {
+      idle.removeFirst();
+    }
+    return idle.length;
+  }
+
+  int videoAt = -1;
+  double videoRate = 0;
   double speed = 0;
   int firstByteMs = 0;
   int deliveredAt = -1;
@@ -233,6 +248,16 @@ class _Pool {
   int _lastBuffer = 0;
   bool get _adaptive =>
       onBytes == null && config.connections == 0 && !config.wide;
+  bool get _steer => independent && _adaptive;
+  int _lastMove = -1000;
+  int get _burstDepth {
+    final t = now;
+    final ready = nodes.values
+        .where((n) => n.rest <= t && n.misses == 0)
+        .fold(0, (sum, n) => sum + n.warm(t));
+    return ready.clamp(5, 8);
+  }
+
   final _sampled = <String>{};
   double _baseline = 0;
   double _pieceMs = 0;
@@ -343,6 +368,13 @@ class _Pool {
       final n = nodes[url.host];
       if (n == null || t - n.last > 90000) return 0;
       if (n.rest > t) return -1;
+      if (_steer && _start > 0 && t - _start < 6000 && !track.audio) {
+        final rate = n.videoAt >= 0 && t - n.videoAt < 15000
+            ? n.videoRate
+            : n.speed;
+        final cost = n.warm(t) > 0 ? 1 : 3 + n.inFlight;
+        return rate / (cost * (1 + n.misses));
+      }
       return n.speed / (1 + n.misses + n.inFlight);
     }
 
@@ -366,6 +398,36 @@ class _Pool {
     return best;
   }
 
+  // Retire one laggard at a time, only to an idle connection that completed
+  // a useful video range during this wait. Audio and old seeks cannot vote.
+  bool _move(_Track track, _Node from, int since, int left, int got) {
+    final t = now;
+    if (since < _start || t - since < 450 || t - _lastMove < 350) return false;
+    for (final u in _rank(track, true)) {
+      final n = nodes[u.host];
+      if (n == from) continue;
+      // _piece retries on the top-ranked alternative. Do not abandon this
+      // request on evidence from some other host further down the list.
+      if (n == null ||
+          n.misses > 0 ||
+          n.videoAt <= since ||
+          t - n.videoAt > 800 ||
+          n.warm(t) == 0 ||
+          n.videoRate < _mib) {
+        return false;
+      }
+      if (got > 0) {
+        final projected = left * (t - since) / got;
+        if (projected < 2 * (100 + left * 1000 / n.videoRate)) {
+          return false;
+        }
+      }
+      _lastMove = t;
+      return true;
+    }
+    return false;
+  }
+
   // Validate the server's coordinates before accepting any bytes. A short,
   // otherwise valid response can resume from the last verified offset.
   Future<Uint8List> _attempt(
@@ -377,9 +439,12 @@ class _Pool {
     bool urgent,
     void Function(int) progress, {
     int? idleMs,
+    bool watch = false,
   }) async {
-    await _enter(job, urgent);
+    job.check();
     final node = nodes.putIfAbsent(url.host, _Node.new);
+    if (_steer && node.warm(now) > 0) node.idle.removeFirst();
+    await _enter(job, urgent);
     HttpClientRequest? request;
     final begin = now;
     void abort() => request?.abort(const HttpException('Cancelled'));
@@ -407,20 +472,37 @@ class _Pool {
         ..set(HttpHeaders.userAgentHeader, userAgent)
         ..set(HttpHeaders.refererHeader, referer);
       final reply = req.close();
-      final response = await reply.timeout(
-        Duration(milliseconds: idleMs ?? 5500),
-        onTimeout: () {
-          // A whole batch can be slow. Don't discard every warm connection
-          // unless an alternative has actually delivered during this wait.
-          if (independent &&
-              idleMs != null &&
-              !job.stopped &&
-              _start > 0 &&
-              !nodes.values.any((n) => n != node && n.deliveredAt > begin)) {
-            return reply.timeout(const Duration(milliseconds: 800));
-          }
-          throw TimeoutException('Slow media response');
-        },
+      final sent = now;
+      Future<HttpClientResponse> waitForReply(int remaining) {
+        final interval = watch ? min(500, remaining) : remaining;
+        return reply.timeout(
+          Duration(milliseconds: interval),
+          onTimeout: () {
+            if (interval < remaining && !job.stopped) {
+              if (_move(track, node, sent, end - start + 1, 0)) {
+                throw TimeoutException('Faster media route available');
+              }
+              return waitForReply(remaining - interval);
+            }
+            // A whole batch can be slow. Don't discard every warm connection
+            // unless an alternative has actually delivered during this wait.
+            if (!watch &&
+                independent &&
+                idleMs != null &&
+                !job.stopped &&
+                _start > 0 &&
+                !nodes.values.any((n) => n != node && n.deliveredAt > begin)) {
+              return reply.timeout(const Duration(milliseconds: 800));
+            }
+            throw TimeoutException('Slow media response');
+          },
+        );
+      }
+
+      // A batch sharing an idle link can take longer than an individual
+      // request. Allow it to recover without expiring all replies at once.
+      final response = await waitForReply(
+        watch ? 3000 + min(5, node.inFlight) * 150 : idleMs ?? 5500,
       );
       final status = response.statusCode;
       if (status == 412 || status == 429) {
@@ -467,6 +549,19 @@ class _Pool {
           onBytes?.call(chunk.length);
           count += chunk.length;
           progress(count);
+          // A retry starts at the missing offset and cannot replace the
+          // original prefix. Never expose bytes beyond a validated range.
+          if (job.prefix case (final offset, final ready)
+              when offset == start && count >= _seekPrefix && count < length) {
+            ready.complete(Uint8List.sublistView(bytes, 0, _seekPrefix));
+            job.prefix = null;
+          }
+          if (watch &&
+              length - count >= 128 * _kib &&
+              count ~/ (32 * _kib) != (count - chunk.length) ~/ (32 * _kib) &&
+              _move(track, node, sent, length - count, count)) {
+            break;
+          }
           // Only publish a complete slice after validating the 206 range.
           // Later bytes go into a disjoint part of the same buffer.
           final slices = track.resumeSlices;
@@ -504,6 +599,14 @@ class _Pool {
       }
       final elapsed = max(1, now - begin);
       final rate = count * 1000 / elapsed;
+      if (_steer) {
+        if (response.persistentConnection) node.idle.add(now);
+        if (!track.audio && count >= 128 * _kib && begin >= _start) {
+          node
+            ..videoAt = now
+            ..videoRate = rate;
+        }
+      }
       node
         ..last = now
         ..deliveredAt = now
@@ -572,6 +675,13 @@ class _Pool {
           landing,
           (_) {},
           idleMs: idle,
+          watch:
+              _steer &&
+              !retry &&
+              !track.audio &&
+              node.bytes > 0 &&
+              _start > 0 &&
+              now - _start < 6000,
         );
       } finally {
         node.inFlight--;
@@ -682,6 +792,7 @@ class _Pool {
   }) async {
     final bytes = BytesBuilder(copy: false);
     String? previous;
+    var disconnected = false;
     for (var round = 0; round < 5; round++) {
       job.check();
       // Keep completed siblings while a transient outage clears. Re-rank
@@ -720,11 +831,22 @@ class _Pool {
                 urls[(index + i + round) % urls.length],
             ];
       if (_adaptive && !direct && !probe && start > 0) {
-        // Use only trailing pieces for exploration. Never delay the first
-        // indexed read or download an additional test range.
+        // A compact read has no trailing pieces. With playback buffered,
+        // let one requested window establish a spare route before a seek.
+        // Never send a probe, open an extra range or delay the initial read.
+        final spare =
+            _steer &&
+            !landing &&
+            _start == 0 &&
+            _sampled.isEmpty &&
+            _lastBuffer >= 2 &&
+            track.resumeOffset != null &&
+            start >= track.resumeOffset! + _mib &&
+            track.segmentBytes <= 512 * _kib &&
+            end - start + 1 == 256 * _kib;
         if (round == 0 &&
             !track.audio &&
-            index >= 2 &&
+            (index >= 2 || spare) &&
             _sampled.length < 2 &&
             proven.isNotEmpty) {
           final candidate = urls
@@ -744,12 +866,11 @@ class _Pool {
         } else if (previous != null) {
           final ranked = _rank(track, true);
           var next = ranked.where((u) => u.host != previous).firstOrNull;
-          // After a partial response, a different untested host can take
-          // longer to connect than the remaining bytes take to download.
-          // Try the proven host once, then rotate normally on failure.
+          // A dropped idle socket does not mean the origin failed. Prefer
+          // another proven host, or reconnect once before trying a cold one.
           if (independent &&
               round == 1 &&
-              bytes.isNotEmpty &&
+              (bytes.isNotEmpty || disconnected) &&
               (nodes[next?.host]?.bytes ?? 0) == 0) {
             next = ranked.where((u) => u.host == previous).firstOrNull ?? next;
           }
@@ -777,9 +898,14 @@ class _Pool {
             (probe && start + bytes.length == track.total)) {
           return bytes.takeBytes();
         }
-      } on Exception {
+      } on Exception catch (error) {
         if (direct || (onBytes != null && round >= 1)) rethrow;
         job.check();
+        disconnected =
+            _steer &&
+            (nodes[previous]?.bytes ?? 0) > 0 &&
+            (error is SocketException ||
+                (error is HttpException && error.uri != null));
       }
       retries++;
     }
@@ -916,6 +1042,7 @@ class _Pool {
           ? min(slots, track.audio || contiguous ? 1 : 4)
           : slots;
       final n = min(lanes, max(1, length ~/ chunk));
+      if (n == 1) job.prefix = parent.prefix;
       final pieces = await Future.wait([
         for (int i = 0; i < n; i++)
           _piece(

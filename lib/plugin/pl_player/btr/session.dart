@@ -33,6 +33,21 @@ abstract class BtrSession {
   Future<Map<String, int>> compare();
   void close();
 
+  // Called only after the viewer opens a new video. A previous successful
+  // audio/video pair can overlap its two TLS handshakes with metadata.
+  static void connect(BtrConfig config) {
+    if (!config.enabled ||
+        !config.independent ||
+        !config.audio ||
+        config.connections != 0 ||
+        config.wide ||
+        config.hosts.length != defaultHosts.length ||
+        !config.hosts.every(defaultHosts.contains)) {
+      return;
+    }
+    _WorkerSession.connect();
+  }
+
   static Future<BtrSession?> open({
     required BtrConfig config,
     bool background = false,
@@ -95,11 +110,81 @@ class _WorkerSession extends BtrSession {
   bool closed = false;
   Completer<Map<String, int>>? _comparison;
 
+  static final _recent = Stopwatch();
+  static ReceivePort? _waiting;
+
+  static void connect() {
+    if (!_recent.isRunning ||
+        _recent.elapsed.inMinutes >= 5 ||
+        _waiting != null ||
+        HttpClient.findProxyFromEnvironment(Uri.https(_nativeHost)) !=
+            'DIRECT') {
+      return;
+    }
+    final events = _waiting = ReceivePort();
+    Isolate.spawn(
+      _connect,
+      events.sendPort,
+      onExit: events.sendPort,
+      debugName: 'BTR',
+    ).then<void>((_) {}, onError: (Object error) => events.sendPort.send(null));
+    Timer(const Duration(seconds: 3), () {
+      if (_waiting == events) {
+        _waiting = null;
+        events.close();
+      }
+    });
+  }
+
+  static Future<void> _connect(SendPort events) async {
+    final gate = ReceivePort();
+    events.send(gate.sendPort);
+    Future<ConnectionTask<SecureSocket>?> dial() async {
+      try {
+        final task = await SecureSocket.startConnect(_nativeHost, 443);
+        task.socket.ignore();
+        return task;
+      } on IOException {
+        return null;
+      }
+    }
+
+    final pending = [dial(), dial()];
+    void release() {
+      for (final opening in pending) {
+        opening.then((task) {
+          task?.cancel();
+          task?.socket.then((socket) => socket.destroy()).ignore();
+        });
+      }
+      pending.clear();
+    }
+
+    final expiry = Timer(const Duration(seconds: 4), release);
+    try {
+      final source = await gate.first.timeout(
+        const Duration(seconds: 4),
+        onTimeout: () => null,
+      );
+      if (source is _Source) await _serveMedia((events, source), pending);
+    } finally {
+      gate.close();
+      expiry.cancel();
+      release();
+    }
+  }
+
   static Future<_WorkerSession?> start(_Source source) async {
-    final events = ReceivePort();
+    final connecting = _waiting;
+    _waiting = null;
+    final events = connecting ?? ReceivePort();
     final ready = Completer<_WorkerSession?>();
     _WorkerSession? session;
     events.listen((message) {
+      if (message is SendPort) {
+        message.send(source);
+        return;
+      }
       if (message == null) {
         events.close();
         if (!ready.isCompleted) ready.complete(null);
@@ -118,6 +203,10 @@ class _WorkerSession extends BtrSession {
       final current = session;
       if (current == null || current.closed) return;
       switch (message) {
+        case 'native':
+          _recent
+            ..reset()
+            ..start();
         case (String text, bool enabled, int hits):
           current
             ..status = text
@@ -133,6 +222,7 @@ class _WorkerSession extends BtrSession {
           current._comparison = null;
       }
     });
+    if (connecting != null) return ready.future;
     try {
       await Isolate.spawn(
         _serveMedia,
@@ -147,7 +237,10 @@ class _WorkerSession extends BtrSession {
     return ready.future;
   }
 
-  static Future<void> _serveMedia((SendPort, _Source) input) async {
+  static Future<void> _serveMedia(
+    (SendPort, _Source) input, [
+    List<Future<ConnectionTask<SecureSocket>?>>? pending,
+  ]) async {
     final (events, source) = input;
     final _LocalSession session;
     try {
@@ -156,11 +249,38 @@ class _WorkerSession extends BtrSession {
       // The exit notification releases the caller to open the original URL.
       return;
     }
+    if (pending != null &&
+        session._pool._steer &&
+        session._video.nativeRoute(source.$1.hosts) != null &&
+        session._audio?.nativeRoute(source.$1.hosts) != null) {
+      session._pool.client.connectionFactory = (uri, proxy, port) async {
+        if (proxy != null) return Socket.startConnect(proxy, port!);
+        if (uri.scheme == 'https' &&
+            uri.host == _nativeHost &&
+            uri.port == 443 &&
+            pending.isNotEmpty) {
+          final task = await pending.removeLast();
+          if (task != null) return task;
+        }
+        return uri.scheme == 'https'
+            ? SecureSocket.startConnect(uri.host, uri.port)
+            : Socket.startConnect(uri.host, uri.port);
+      };
+    }
     final requests = ReceivePort();
     session.onInterrupted = () => events.send('interrupted');
     events.send((requests.sendPort, session.video, session.audio));
-    void update() =>
-        events.send((session.status, session.canCompare, session.cacheHits));
+    var reported = false;
+    void update() {
+      if (!reported &&
+          session._video.probeHost == _nativeHost &&
+          session._audio?.probeHost == _nativeHost) {
+        reported = true;
+        events.send('native');
+      }
+      events.send((session.status, session.canCompare, session.cacheHits));
+    }
+
     final timer = Timer.periodic(const Duration(seconds: 1), (_) => update());
     try {
       await for (final command in requests) {
@@ -423,8 +543,9 @@ class _LocalSession extends BtrSession {
     int start,
     int end,
     _Job job,
-    bool startup,
-  ) async {
+    bool startup, {
+    Completer<Uint8List>? prefix,
+  }) async {
     // mpv reopens overlapping, open-ended ranges while probing the index.
     // A new offset can reuse a subrange of any verified window on this track.
     bool covers((bool, int, int) k) =>
@@ -440,6 +561,7 @@ class _LocalSession extends BtrSession {
     final key = overlap ?? (track.audio, start, end);
     final transfer = _loading.putIfAbsent(key, () {
       final fresh = _Transfer();
+      if (prefix != null) fresh.prefix = (start, prefix);
       fresh.bytes = _download(track, start, end, fresh, startup);
       return fresh;
     });
@@ -562,6 +684,16 @@ class _LocalSession extends BtrSession {
       final seekEnd = landing && !track.audio
           ? start + min<int>(6 * _mib, track.seekBytes(start))
           : start;
+      final burstDepth = _pool._steer && seekEnd > start
+          ? _pool._burstDepth
+          : 8;
+      var compact =
+          _pool._steer &&
+          !landing &&
+          !track.audio &&
+          start == track.resumeOffset &&
+          track.segmentBytes > 0 &&
+          track.segmentBytes <= 512 * _kib;
       if (!head) {
         if (track.seeking) {
           for (final reader in track.readers.toList()) {
@@ -579,7 +711,23 @@ class _LocalSession extends BtrSession {
       var cursor = start;
       var first = true;
       var next = start;
-      final pending = Queue<Future<Uint8List>>();
+      final pending = Queue<(Future<Uint8List>, Completer<Uint8List>?)>();
+      // Keep the tail in its queue slot. Delivering a verified prefix
+      // must not increase the number of outstanding ranges.
+      Future<Uint8List> takeWindow() async {
+        final (read, prefix) = pending.removeFirst();
+        if (prefix == null) return read;
+        final data = await Future.any([read, prefix.future]);
+        if (data.length == _seekPrefix) {
+          final tail = read.then(
+            (full) => Uint8List.sublistView(full, _seekPrefix),
+          );
+          tail.ignore();
+          pending.addFirst((tail, null));
+        }
+        return data;
+      }
+
       do {
         // A seek can stop this reader while its last flush is blocked.
         // Never enqueue another window for the retired socket.
@@ -614,14 +762,19 @@ class _LocalSession extends BtrSession {
         // decoder can start on the first one. Stay below two normal windows.
         final seekingVideo =
             landing && !track.audio && cursor < start + 6 * _mib;
-        // When the first read already contains the entire keyframe group,
-        // avoid opening two large batches while software decoding catches up.
+        // A small indexed group can already cover several seconds. Do not
+        // queue two 2 MiB windows just because the first MiB has drained.
+        // Return to normal scheduling as soon as a larger group is needed.
+        if (compact && cursor >= start + _mib) {
+          final remaining = track.seekBytes(cursor);
+          compact = remaining > 0 && remaining <= 512 * _kib;
+        }
         final resuming =
             !landing &&
             !track.audio &&
             start == track.resumeOffset &&
             track.segmentBytes <= 512 * _kib &&
-            cursor < start + _mib;
+            (cursor < start + _mib || compact);
         // Only replenish the first burst within the requested index entry.
         final burst =
             seekingVideo && _playing && _pool.limit >= 12 && next < seekEnd;
@@ -636,7 +789,7 @@ class _LocalSession extends BtrSession {
             _buffered < 3 &&
             _pool.limit >= 8;
         final depth = burst
-            ? (_pool._adaptive && _pool.limit >= 16 ? 8 : 5)
+            ? (_pool._adaptive && _pool.limit >= 16 ? burstDepth : 5)
             : rolling
             ? 4
             : (first && !landing) ||
@@ -657,6 +810,8 @@ class _LocalSession extends BtrSession {
               ? (next == start
                     ? (burst ? _prefixSize : 256 * _kib)
                     : 512 * _kib)
+              : compact && next >= start + _mib
+              ? 256 * _kib
               : resuming
               ? 512 * _kib
               : first || opening
@@ -687,14 +842,20 @@ class _LocalSession extends BtrSession {
             if (key.$1 != track.audio || key.$3 < next) continue;
             last = min(last, key.$2 > next ? key.$2 - 1 : key.$3);
           }
-          final read = _read(track, next, last, job, first);
+          final prefix =
+              _pool._steer &&
+                  (burst || rolling) &&
+                  last - next + 1 > _seekPrefix
+              ? Completer<Uint8List>()
+              : null;
+          final read = _read(track, next, last, job, first, prefix: prefix);
           // A seek or an earlier failure can abandon this queued Future.
           // Awaiting it below still propagates errors for the active reader.
           read.ignore();
-          pending.add(read);
+          pending.add((read, prefix));
           next = last + 1;
         }
-        final bytes = head ? null : await pending.removeFirst();
+        final bytes = head ? null : await takeWindow();
         job.check();
         if (first) {
           response.headers
