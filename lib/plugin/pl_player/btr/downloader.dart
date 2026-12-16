@@ -530,12 +530,15 @@ class _Pool {
 
     unawaited(run(urls.first, false));
     Timer? timer;
-    final native = urls.first == track.nativeRoute(config.hosts);
+    // A mirror can outrank the signed route mid-seek. Keep a single active
+    // request per media range across that switch. _piece retries failures.
+    final signed = track.nativeRoute(config.hosts);
+    final native = urls.first == signed;
     if (probe && !native) {
       for (final url in urls.skip(1)) {
         unawaited(run(url, true));
       }
-    } else if (urls.length > 1 && (!native || probe)) {
+    } else if (urls.length > 1 && (signed == null || probe)) {
       final delay = _pieceMs == 0
           ? 900
           : (_pieceMs * 1.5).round().clamp(250, 900);
