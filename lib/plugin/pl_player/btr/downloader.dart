@@ -185,6 +185,7 @@ class _Transfer extends _Job {
 
 class _Node {
   double speed = 0;
+  int inFlight = 0;
   int last = 0;
   int misses = 0;
   int rest = 0;
@@ -222,6 +223,9 @@ class _Pool {
   int _start = 0;
   int _pressure = 0;
   int _lastBuffer = 0;
+  bool get _adaptive =>
+      onBytes == null && config.connections == 0 && !config.wide;
+  final _sampled = <String>{};
   double _baseline = 0;
   double _pieceMs = 0;
   double _bps = 0;
@@ -331,7 +335,7 @@ class _Pool {
       final n = nodes[url.host];
       if (n == null || t - n.last > 90000) return 0;
       if (n.rest > t) return -1;
-      return n.speed / (1 + n.misses);
+      return n.speed / (1 + n.misses + n.inFlight);
     }
 
     final order = urls.asMap().map((i, u) => MapEntry(u, i));
@@ -363,8 +367,9 @@ class _Pool {
     int end,
     _Job job,
     bool urgent,
-    void Function(int) progress,
-  ) async {
+    void Function(int) progress, {
+    int? idleMs,
+  }) async {
     await _enter(job, urgent);
     final node = nodes.putIfAbsent(url.host, _Node.new);
     HttpClientRequest? request;
@@ -374,7 +379,17 @@ class _Pool {
     final timeout = Timer(const Duration(seconds: 15), abort);
     try {
       job.check();
-      final req = request = await client.getUrl(url);
+      final opening = client.getUrl(url);
+      final req = request = idleMs == null
+          ? await opening
+          : await opening.timeout(
+              Duration(milliseconds: idleMs),
+              onTimeout: () {
+                // The socket may become available after we have moved on.
+                opening.then((lateRequest) => lateRequest.abort()).ignore();
+                throw TimeoutException('Slow media connection');
+              },
+            );
       if (job.stopped) abort();
       job.check();
       req.followRedirects = false;
@@ -384,7 +399,7 @@ class _Pool {
         ..set(HttpHeaders.userAgentHeader, userAgent)
         ..set(HttpHeaders.refererHeader, referer);
       final response = await req.close().timeout(
-        const Duration(milliseconds: 5500),
+        Duration(milliseconds: idleMs ?? 5500),
       );
       final status = response.statusCode;
       if (status == 412 || status == 429) {
@@ -412,7 +427,7 @@ class _Pool {
       var count = 0;
       try {
         await for (final chunk in response.timeout(
-          const Duration(seconds: 4),
+          Duration(milliseconds: idleMs ?? 4000),
         )) {
           job.check();
           if (now - begin > 15000) throw TimeoutException('Transfer timeout');
@@ -447,17 +462,23 @@ class _Pool {
           }
         }
       } on IOException {
-        if (count < 32 * _kib || count >= length) rethrow;
+        if (count == 0 || count >= length) rethrow;
       } on TimeoutException {
-        if (count < 32 * _kib || count >= length) rethrow;
+        if (count == 0 || count >= length) rethrow;
       }
       job.check();
-      if ((count < length && count < 32 * _kib) ||
-          (track.total != null && track.total != total)) {
+      if (count == 0 || (track.total != null && track.total != total)) {
         throw const HttpException('Inconsistent media');
       }
       track.total = total;
       if (start == 0) track.probeHost = url.host;
+      if (count < length) {
+        // The range was validated. Preserve even a short prefix and resume
+        // exactly at its end, without rewarding a stalled node.
+        node.last = now;
+        node.misses++;
+        return Uint8List.sublistView(bytes, 0, count);
+      }
       final elapsed = max(1, now - begin);
       final rate = count * 1000 / elapsed;
       node
@@ -470,11 +491,18 @@ class _Pool {
           : _pieceMs * .8 + elapsed * .2;
       _bps = _bps == 0 ? rate : _bps * .8 + rate * .2;
       return Uint8List.sublistView(bytes, 0, count);
-    } on Exception {
+    } on Exception catch (error) {
       abort();
       if (!job.stopped) {
         node.last = now;
-        if (++node.misses >= 2) node.rest = now + 90000;
+        node.misses++;
+        // A scheduling deadline is not an outage. Never blacklist a
+        // working route for two concurrent early switches.
+        if (idleMs != null && error is TimeoutException) {
+          node.misses = 1;
+        } else if (node.misses >= 2) {
+          node.rest = now + 90000;
+        }
       }
       rethrow;
     } finally {
@@ -494,7 +522,36 @@ class _Pool {
     _Job parent, {
     bool probe = false,
     bool landing = false,
+    bool retry = false,
   }) async {
+    if (_adaptive && !probe && start > 0 && urls.length > 1) {
+      // A new route carries a distinct part of the player's request. Only
+      // abandon a known route early when another has actually delivered.
+      final node = nodes.putIfAbsent(urls.first.host, _Node.new);
+      final backup = urls.skip(1).any((u) => (nodes[u.host]?.bytes ?? 0) > 0);
+      // Reserve synchronously, before _enter yields. Other queued reads
+      // can now choose a less busy route instead of all following one host.
+      final queued = node.inFlight++;
+      try {
+        final idle = retry || !backup
+            ? null
+            : node.bytes == 0
+            ? 850
+            : min(2400, 1000 + 300 * queued);
+        return await _attempt(
+          track,
+          urls.first,
+          start,
+          end,
+          parent,
+          landing,
+          (_) {},
+          idleMs: idle,
+        );
+      } finally {
+        node.inFlight--;
+      }
+    }
     final race = _Job();
     parent.check();
     parent.cancel.add(race.stop);
@@ -582,6 +639,7 @@ class _Pool {
     bool probe = false,
   }) async {
     final bytes = BytesBuilder(copy: false);
+    String? previous;
     for (var round = 0; round < 5; round++) {
       job.check();
       // Keep completed siblings while a transient outage clears. Re-rank
@@ -605,17 +663,55 @@ class _Pool {
                 )
                 .toList()
           : const <Uri>[];
+      // The ranked list already discounts busy and unsuccessful routes.
+      // Do not cycle a slow mirror back into a critical read by index.
+      final lane = _adaptive ? 0 : index;
       final rotated = direct
           ? [Uri.parse(track.original)]
           : proven.isNotEmpty
           ? [
-              proven[index % proven.length],
-              ...urls.where((u) => u != proven[index % proven.length]),
+              proven[lane % proven.length],
+              ...urls.where((u) => u != proven[lane % proven.length]),
             ]
           : [
               for (int i = 0; i < urls.length; i++)
                 urls[(index + i + round) % urls.length],
             ];
+      if (_adaptive && !direct && !probe && start > 0) {
+        // Use only trailing pieces for exploration. Never delay the first
+        // indexed read or download an additional test range.
+        if (round == 0 &&
+            !track.audio &&
+            index >= 2 &&
+            _sampled.length < 2 &&
+            proven.isNotEmpty) {
+          final candidate = urls
+              .where(
+                (u) =>
+                    !nodes.containsKey(u.host) &&
+                    !_sampled.contains(u.host) &&
+                    overseasHosts.contains(u.host),
+              )
+              .firstOrNull;
+          if (candidate != null) {
+            _sampled.add(candidate.host);
+            rotated
+              ..remove(candidate)
+              ..insert(0, candidate);
+          }
+        } else if (previous != null) {
+          final next = _rank(
+            track,
+            true,
+          ).where((u) => u.host != previous).firstOrNull;
+          if (next != null) {
+            rotated
+              ..remove(next)
+              ..insert(0, next);
+          }
+        }
+      }
+      previous = rotated.first.host;
       try {
         final chunk = await _race(
           track,
@@ -625,6 +721,7 @@ class _Pool {
           job,
           landing: landing,
           probe: probe && round == 0,
+          retry: round != 0,
         );
         bytes.add(chunk);
         if (bytes.length == end - start + 1 ||
@@ -734,13 +831,10 @@ class _Pool {
       final warm = urls.isNotEmpty && (nodes[urls.first.host]?.bytes ?? 0) > 0;
       final automatic =
           warm && onBytes == null && !config.wide && config.connections == 0;
-      // A signed, working source can send a short window in one request.
+      // A working source can send a short window in one request.
       // The ordered reader already pipelines the next windows. Splitting
       // each again would block delivery on its slowest sub-request.
-      final contiguous =
-          automatic &&
-          length <= 512 * _kib &&
-          urls.first == track.nativeRoute(config.hosts);
+      final contiguous = automatic && length <= 512 * _kib;
       final lanes = automatic
           ? min(slots, track.audio || contiguous ? 1 : 4)
           : slots;

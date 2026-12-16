@@ -1093,6 +1093,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     video = mediaUrl(video, audioSource);
     // Local range reads can include a size probe and a 25 s repair window.
     // Keep this option scoped to this media, never to live or direct playback.
+    final is8k = (width ?? 0) >= 7680 && (height ?? 0) >= 4320;
     final options = btr == null
         ? extras
         : {
@@ -1103,15 +1104,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
                 hwdec != null &&
                 hwdec != 'no' &&
                 !onlyPlayAudio.value &&
-                (width ?? 0) >= 7680 &&
-                (height ?? 0) >= 4320)
+                is8k)
               'hwdec': 'd3d11va-copy',
             // BTR already has queued ranges outside mpv's own buffer.
             // Keep explicit user settings and direct playback unchanged.
             if (Platform.isWindows &&
                 !GStorage.setting.containsKey(SettingBoxKey.bufferSec)) ...{
-              'cache-secs': (6 * _playbackSpeed.value).toStringAsFixed(3),
-              'demuxer-hysteresis-secs': (4 * _playbackSpeed.value)
+              'cache-secs': ((is8k ? 4 : 6) * _playbackSpeed.value)
+                  .toStringAsFixed(3),
+              'demuxer-hysteresis-secs': ((is8k ? 3 : 4) * _playbackSpeed.value)
                   .toStringAsFixed(3),
             },
             // DASH MP4 headers already declare the streams. Probe only if missing.

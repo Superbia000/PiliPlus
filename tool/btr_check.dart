@@ -56,6 +56,8 @@ class Origin {
   final media = {videoPath: makeMedia(17), audioPath: makeMedia(89)};
   Completer<void>? holdResume;
   Completer<void>? holdTail;
+  int? stallAt;
+  final stalledRequestDone = Completer<void>();
   final requests = <({String path, String node, int start, int end})>[];
   final badHeaders = <String>[];
   bool corruptNext = false;
@@ -122,6 +124,7 @@ class Origin {
       if (start >= 200000 + afterSeek && holdTail != null) {
         await holdTail!.future;
       }
+      if (start == stallAt) response.bufferOutput = false;
       response.statusCode = HttpStatus.partialContent;
       response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
       response.headers.set(
@@ -132,7 +135,12 @@ class Origin {
       );
       response.contentLength = end - start + 1;
       final gate = holdResume;
-      if (path == videoPath && start == 200000 && gate != null) {
+      if (path == videoPath && start == stallAt) {
+        response.add(Uint8List.sublistView(contents, start, start + 8192));
+        await response.flush();
+        await Future<void>.delayed(const Duration(milliseconds: 1800));
+        response.add(Uint8List.sublistView(contents, start + 8192, end + 1));
+      } else if (path == videoPath && start == 200000 && gate != null) {
         // Hold the rest of the 512 KiB request until the player has read
         // across the first two 64 KiB slices on the same connection.
         response.add(Uint8List.sublistView(contents, start, start + 131072));
@@ -153,6 +161,9 @@ class Origin {
       // 播放已取得其他節點的資料後，可提早關閉這條連線。
     } finally {
       active--;
+      if (start == stallAt && !stalledRequestDone.isCompleted) {
+        stalledRequestDone.complete();
+      }
     }
   }
 }
@@ -503,6 +514,69 @@ Future<void> verify(Origin origin, HttpClient client) async {
     origin.requests.clear();
   }
   print('PASS 原始播放網址、分段索引與自選站點');
+
+  final adaptive = (await open(const BtrConfig(enabled: true), native: true))!;
+  try {
+    await request(client, adaptive.video, method: 'HEAD');
+    const first = 2000000;
+    const batch = first + 256 * 1024;
+    const last = batch + 2 * 1024 * 1024 - 1;
+    const stalled = batch + 1024 * 1024;
+    origin.stallAt = stalled;
+    final result = await request(
+      client,
+      adaptive.video,
+      range: 'bytes=$first-$last',
+    );
+    expectBytes(result, origin.media[videoPath]!, first, last, '自動換線');
+    final reads = origin.requests.where((r) => r.start >= batch);
+    final slow = reads.singleWhere((r) => r.start == stalled);
+    final resumed = reads.singleWhere((r) => r.start == stalled + 8192);
+    check(
+      slow.node != nativeHost &&
+          resumed.node != slow.node &&
+          resumed.end == slow.end &&
+          reads.length == 5,
+      '換線應只補缺少的尾段，已交付的資料不能再抓一次',
+    );
+    print('PASS 慢速分段換線續傳，保留首 8 KiB 及其他已完成分段');
+    final before = origin.requests.length;
+    const block = 256 * 1024;
+    final offsets = [for (var i = 0; i < 4; i++) last + 1 + i * block];
+    final replies = await Future.wait([
+      for (final offset in offsets)
+        request(
+          client,
+          adaptive.video,
+          range: 'bytes=$offset-${offset + block - 1}',
+        ),
+    ]);
+    for (final (i, offset) in offsets.indexed) {
+      expectBytes(
+        replies[i],
+        origin.media[videoPath]!,
+        offset,
+        offset + block - 1,
+        '分散排程',
+      );
+    }
+    final batchReads = origin.requests.skip(before);
+    check(
+      batchReads.length == offsets.length &&
+          batchReads.map((r) => r.node).toSet().length >= 2,
+      '同批請求應分散到可用線路且不重複下載',
+    );
+    print('PASS 同批四個分段分散至多條已驗證線路');
+  } finally {
+    if (origin.stallAt != null) {
+      await origin.stalledRequestDone.future.timeout(
+        const Duration(seconds: 3),
+      );
+    }
+    origin.stallAt = null;
+    adaptive.close();
+    origin.requests.clear();
+  }
 
   final parallel = await open(const BtrConfig(enabled: true, connections: 12));
   if (parallel == null) throw StateError('無法開啟預讀');

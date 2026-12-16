@@ -410,7 +410,7 @@ class BtrSession {
             _buffered < 3 &&
             _pool.limit >= 8;
         final depth = burst
-            ? 5
+            ? (_pool._adaptive && _pool.limit >= 16 ? 8 : 5)
             : rolling
             ? 4
             : (first && !landing) ||
