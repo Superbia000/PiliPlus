@@ -452,17 +452,59 @@ class _Pool {
     final timeout = Timer(const Duration(seconds: 15), abort);
     try {
       job.check();
-      final opening = client.getUrl(url);
-      final req = request = idleMs == null
-          ? await opening
-          : await opening.timeout(
-              Duration(milliseconds: idleMs),
-              onTimeout: () {
-                // The socket may become available after we have moved on.
-                opening.then((lateRequest) => lateRequest.abort()).ignore();
-                throw TimeoutException('Slow media connection');
-              },
-            );
+      var since = begin;
+      var count = 0;
+      var length = end - start + 1;
+      // Poll the same pending operation, including gaps between body chunks.
+      // A quiet group gets time to recover. Never send a second range here.
+      Future<T> waitForProgress<T extends Object>(
+        Future<T> next,
+        int remaining, {
+        bool headers = false,
+      }) {
+        final interval = watch ? min(500, remaining) : remaining;
+        return next.timeout(
+          Duration(milliseconds: interval),
+          onTimeout: () {
+            job.check();
+            if (watch && interval < remaining) {
+              final left = length - count;
+              if (left >= 32 * _kib && _move(track, node, since, left, count)) {
+                throw TimeoutException('Faster media route available');
+              }
+              return waitForProgress(next, remaining - interval);
+            }
+            if (headers &&
+                !watch &&
+                independent &&
+                idleMs != null &&
+                _start > 0 &&
+                !nodes.values.any((n) => n != node && n.deliveredAt > begin)) {
+              return next.timeout(const Duration(milliseconds: 800));
+            }
+            throw TimeoutException('Slow media response');
+          },
+        );
+      }
+
+      // Match the timeout callback type to the public HTTP result types.
+      final opening = Future<HttpClientRequest>.value(client.getUrl(url));
+      final quietMs = idleMs == null
+          ? 4000
+          : watch
+          ? 2400
+          : idleMs;
+      final HttpClientRequest req;
+      try {
+        req = idleMs == null && !watch
+            ? await opening
+            : await waitForProgress<HttpClientRequest>(opening, quietMs);
+      } on Exception {
+        // A delayed socket must never launch the abandoned range.
+        opening.then((late) => late.abort()).ignore();
+        rethrow;
+      }
+      request = req;
       if (job.stopped) abort();
       job.check();
       req.followRedirects = false;
@@ -471,38 +513,11 @@ class _Pool {
         ..set(HttpHeaders.acceptEncodingHeader, 'identity')
         ..set(HttpHeaders.userAgentHeader, userAgent)
         ..set(HttpHeaders.refererHeader, referer);
-      final reply = req.close();
-      final sent = now;
-      Future<HttpClientResponse> waitForReply(int remaining) {
-        final interval = watch ? min(500, remaining) : remaining;
-        return reply.timeout(
-          Duration(milliseconds: interval),
-          onTimeout: () {
-            if (interval < remaining && !job.stopped) {
-              if (_move(track, node, sent, end - start + 1, 0)) {
-                throw TimeoutException('Faster media route available');
-              }
-              return waitForReply(remaining - interval);
-            }
-            // A whole batch can be slow. Don't discard every warm connection
-            // unless an alternative has actually delivered during this wait.
-            if (!watch &&
-                independent &&
-                idleMs != null &&
-                !job.stopped &&
-                _start > 0 &&
-                !nodes.values.any((n) => n != node && n.deliveredAt > begin)) {
-              return reply.timeout(const Duration(milliseconds: 800));
-            }
-            throw TimeoutException('Slow media response');
-          },
-        );
-      }
-
-      // A batch sharing an idle link can take longer than an individual
-      // request. Allow it to recover without expiring all replies at once.
-      final response = await waitForReply(
+      since = now;
+      final response = await waitForProgress(
+        Future<HttpClientResponse>.value(req.close()),
         watch ? 3000 + min(5, node.inFlight) * 150 : idleMs ?? 5500,
+        headers: true,
       );
       final status = response.statusCode;
       if (status == 412 || status == 429) {
@@ -516,7 +531,7 @@ class _Pool {
       final total = match == null ? null : int.tryParse(match[2]!);
       final last = match == null ? null : int.tryParse(match[1]!);
       // HTTP ranges ending beyond EOF are clipped to the real last byte.
-      final length = (total == null ? end : min(end, total - 1)) - start + 1;
+      length = (total == null ? end : min(end, total - 1)) - start + 1;
       if (status != 206 ||
           total == null ||
           length <= 0 ||
@@ -527,12 +542,11 @@ class _Pool {
         throw HttpException('Invalid media response ($status)');
       }
       final bytes = Uint8List(length);
-      var count = 0;
       var latency = 0;
+      final stream = StreamIterator(response);
       try {
-        await for (final chunk in response.timeout(
-          Duration(milliseconds: idleMs ?? 4000),
-        )) {
+        while (await waitForProgress(stream.moveNext(), quietMs)) {
+          final chunk = stream.current;
           job.check();
           if (now - begin > 15000) throw TimeoutException('Transfer timeout');
           if (count + chunk.length > length)
@@ -559,7 +573,7 @@ class _Pool {
           if (watch &&
               length - count >= 128 * _kib &&
               count ~/ (32 * _kib) != (count - chunk.length) ~/ (32 * _kib) &&
-              _move(track, node, sent, length - count, count)) {
+              _move(track, node, since, length - count, count)) {
             break;
           }
           // Only publish a complete slice after validating the 206 range.
@@ -583,6 +597,8 @@ class _Pool {
         if (count == 0 || count >= length) rethrow;
       } on TimeoutException {
         if (count == 0 || count >= length) rethrow;
+      } finally {
+        await stream.cancel();
       }
       job.check();
       if (count == 0 || (track.total != null && track.total != total)) {
@@ -1002,6 +1018,8 @@ class _Pool {
         }).toList();
         int cost(Uri u) {
           final node = nodes[u.host]!;
+          // Other active requests don't queue this read if a socket is free.
+          if (_steer && node.warm(now) > 0) return node.firstByteMs;
           return node.firstByteMs * (1 + node.inFlight);
         }
 

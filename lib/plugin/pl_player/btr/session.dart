@@ -694,6 +694,7 @@ class _LocalSession extends BtrSession {
           start == track.resumeOffset &&
           track.segmentBytes > 0 &&
           track.segmentBytes <= 512 * _kib;
+      var transitionEnd = 0;
       if (!head) {
         if (track.seeking) {
           for (final reader in track.readers.toList()) {
@@ -764,11 +765,15 @@ class _LocalSession extends BtrSession {
             landing && !track.audio && cursor < start + 6 * _mib;
         // A small indexed group can already cover several seconds. Do not
         // queue two 2 MiB windows just because the first MiB has drained.
-        // Return to normal scheduling as soon as a larger group is needed.
+        // Enter the first larger group one window at a time. Jumping from
+        // 256 KiB straight to two 2 MiB windows can strand both on a seek.
         if (compact && cursor >= start + _mib) {
           final remaining = track.seekBytes(cursor);
           compact = remaining > 0 && remaining <= 512 * _kib;
+          if (!compact) transitionEnd = cursor + remaining;
         }
+        final transition =
+            cursor < transitionEnd && _playing && !_buffering && _buffered > 0;
         final resuming =
             !landing &&
             !track.audio &&
@@ -795,6 +800,7 @@ class _LocalSession extends BtrSession {
             : (first && !landing) ||
                   seekingVideo ||
                   resuming ||
+                  transition ||
                   opening ||
                   track.audio ||
                   _pool.limit < 8 ||
@@ -818,8 +824,11 @@ class _LocalSession extends BtrSession {
               ? 256 * _kib
               : _buffered >= 3
               ? 512 * _kib
+              : transition
+              ? _mib
               : _window;
           var last = min(end, next + window - 1);
+          if (transition) last = min(last, transitionEnd - 1);
           if (burst) {
             last = min(last, seekEnd - 1);
             // Some CDNs cut a response at a MiB boundary. Align the
