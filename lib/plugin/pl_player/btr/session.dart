@@ -590,6 +590,20 @@ class _LocalSession extends BtrSession {
             track.headers.contains(job)) {
           // mpv only replaces the audio header after receiving video data.
           // Let the indexed read win, with a bound for demuxers needing more.
+          // Don't fetch video from the beginning while mpv is still
+          // opening the audio index for a nonzero playback position.
+          final audioIndex = _audio?.probing;
+          if (_pool.independent && !track.audio && audioIndex != null) {
+            await audioIndex
+                .then<void>(
+                  (_) {},
+                  onError: (Object _) {
+                    // The audio request reports its own failure to the player.
+                  },
+                )
+                .timeout(const Duration(milliseconds: 500), onTimeout: () {});
+            job.check();
+          }
           await Future<void>.delayed(
             Duration(milliseconds: track.audio ? 1100 : 250),
           );
@@ -651,7 +665,14 @@ class _LocalSession extends BtrSession {
               ? 512 * _kib
               : _window;
           var last = min(end, next + window - 1);
-          if (burst) last = min(last, seekEnd - 1);
+          if (burst) {
+            last = min(last, seekEnd - 1);
+            // Some CDNs cut a response at a MiB boundary. Align the
+            // following ranges without extending either end of the seek.
+            if (_pool.independent && _pool._adaptive && next != start) {
+              last = min(last, next + _mib - next % _mib - 1);
+            }
+          }
           final offset = track.resumeOffset;
           if (track.resumeSlices != null &&
               offset != null &&

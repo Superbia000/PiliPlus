@@ -742,10 +742,17 @@ class _Pool {
               ..insert(0, candidate);
           }
         } else if (previous != null) {
-          final next = _rank(
-            track,
-            true,
-          ).where((u) => u.host != previous).firstOrNull;
+          final ranked = _rank(track, true);
+          var next = ranked.where((u) => u.host != previous).firstOrNull;
+          // After a partial response, a different untested host can take
+          // longer to connect than the remaining bytes take to download.
+          // Try the proven host once, then rotate normally on failure.
+          if (independent &&
+              round == 1 &&
+              bytes.isNotEmpty &&
+              (nodes[next?.host]?.bytes ?? 0) == 0) {
+            next = ranked.where((u) => u.host == previous).firstOrNull ?? next;
+          }
           if (next != null) {
             rotated
               ..remove(next)
