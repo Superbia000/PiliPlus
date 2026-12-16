@@ -38,6 +38,7 @@ class _BtrSettingsDialogState extends State<_BtrSettingsDialog> {
   late final _original = BtrPrefs.read();
   late var _enabled = _original.enabled;
   late var _audio = _original.audio;
+  late var _preferD3d11 = _original.preferD3d11;
   late var _count = _original.connections;
   late var _hosts = _original.hosts.toList();
   late var _wide = _original.wide;
@@ -57,6 +58,7 @@ class _BtrSettingsDialogState extends State<_BtrSettingsDialog> {
   bool get _changed =>
       _enabled != _original.enabled ||
       _audio != _original.audio ||
+      _preferD3d11 != _original.preferD3d11 ||
       _count != _original.connections ||
       _wide != _original.wide ||
       !listEquals(_hosts, _original.hosts);
@@ -153,6 +155,7 @@ class _BtrSettingsDialogState extends State<_BtrSettingsDialog> {
           hosts: _hosts.toList(),
           wide: _canUseWide && _wide,
           audio: _audio,
+          preferD3d11: _preferD3d11,
         ),
       );
       if (mounted) Navigator.of(context).pop(true);
@@ -192,6 +195,14 @@ class _BtrSettingsDialogState extends State<_BtrSettingsDialog> {
               value: _audio,
               onChanged: (value) => setState(() => _audio = value),
             ),
+            if (defaultTargetPlatform == TargetPlatform.windows)
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('8K 优先使用 D3D11 硬件解码'),
+                subtitle: const Text('仅用于 BTR 视频，需开启硬件解码。关闭后沿用播放器设置。'),
+                value: _preferD3d11,
+                onChanged: (value) => setState(() => _preferD3d11 = value),
+              ),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
@@ -331,6 +342,7 @@ class _BtrSettingsDialogState extends State<_BtrSettingsDialog> {
                   const defaults = BtrConfig();
                   _enabled = defaults.enabled;
                   _audio = defaults.audio;
+                  _preferD3d11 = defaults.preferD3d11;
                   _count = defaults.connections;
                   _hosts = defaults.hosts.toList();
                   _wide = defaults.wide;

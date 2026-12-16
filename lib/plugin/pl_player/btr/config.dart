@@ -55,6 +55,7 @@ class BtrConfig {
     this.hosts = defaultHosts,
     this.wide = false,
     this.audio = true,
+    this.preferD3d11 = false,
   });
 
   final bool enabled;
@@ -62,6 +63,7 @@ class BtrConfig {
   final List<String> hosts;
   final bool wide;
   final bool audio;
+  final bool preferD3d11;
 
   factory BtrConfig.fromJson(Map map) {
     final raw = map['hosts'];
@@ -72,6 +74,7 @@ class BtrConfig {
     return BtrConfig(
       enabled: map['enabled'] == true,
       audio: map['audio'] != false,
+      preferD3d11: map['preferD3d11'] == true,
       connections: count is int && const [4, 8, 16, 32, 64, 128].contains(count)
           ? count
           : 0,
@@ -87,6 +90,7 @@ class BtrConfig {
     'enabled': enabled,
     'connections': connections,
     'audio': audio,
+    'preferD3d11': preferD3d11,
     'hosts': hosts,
     'wide': wide,
   };

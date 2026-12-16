@@ -5,7 +5,8 @@ import 'dart:typed_data';
 import '../lib/plugin/pl_player/btr/config.dart';
 import '../lib/plugin/pl_player/btr/session.dart';
 
-const size = 5 * 1024 * 1024 + 123;
+const size = 9 * 1024 * 1024 + 123;
+const afterSeek = 6 * 1024 * 1024 + 512 * 1024;
 const nativeHost = 'upos-hz-mirrorakam.akamaized.net';
 const videoPath = '/media/video.m4s';
 const audioPath = '/media/audio.m4s';
@@ -54,6 +55,7 @@ class FixtureClient implements HttpClient {
 class Origin {
   final media = {videoPath: makeMedia(17), audioPath: makeMedia(89)};
   Completer<void>? holdResume;
+  Completer<void>? holdTail;
   final requests = <({String path, String node, int start, int end})>[];
   final badHeaders = <String>[];
   bool corruptNext = false;
@@ -117,6 +119,9 @@ class Origin {
     }
     try {
       await Future<void>.delayed(const Duration(milliseconds: 55));
+      if (start >= 200000 + afterSeek && holdTail != null) {
+        await holdTail!.future;
+      }
       response.statusCode = HttpStatus.partialContent;
       response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
       response.headers.set(
@@ -166,6 +171,7 @@ Future<MediaReply> request(
   String url, {
   String method = 'GET',
   String? range,
+  Completer<void>? receivedPrefix,
 }) async {
   final outgoing = await client.openUrl(method, Uri.parse(url));
   if (range != null) outgoing.headers.set(HttpHeaders.rangeHeader, range);
@@ -173,6 +179,9 @@ Future<MediaReply> request(
   final body = BytesBuilder(copy: false);
   await for (final chunk in incoming) {
     body.add(chunk);
+    if (body.length >= afterSeek && receivedPrefix?.isCompleted == false) {
+      receivedPrefix!.complete();
+    }
   }
   return MediaReply(
     incoming.statusCode,
@@ -201,6 +210,12 @@ void expectBytes(
 }
 
 Future<void> verify(Origin origin, HttpClient client) async {
+  check(
+    !BtrConfig.fromJson(const {}).preferD3d11 &&
+        BtrConfig.fromJson(const BtrConfig(preferD3d11: true).toJson())
+            .preferD3d11,
+    '舊設定應保留原解碼方式，選用 D3D11 後應可存取',
+  );
   final config = BtrConfig(
     enabled: true,
     connections: 4,
@@ -397,25 +412,16 @@ Future<void> verify(Origin origin, HttpClient client) async {
       );
       expectBytes(resumed, origin.media[videoPath]!, 200000, last, '索引定位');
       if (large) {
-        final pieces =
-            origin.requests
-                .where(
-                  (r) =>
-                      r.path == videoPath &&
-                      r.start >= 200000 &&
-                      r.start <= last,
-                )
-                .toList()
-              ..sort((a, b) => a.start.compareTo(b.start));
-        // The pool may further divide a block between proven routes.
-        check(pieces.length >= 4, '自動續播沒有拆分首段');
-        var next = 200000;
-        for (final piece in pieces) {
-          check(piece.end - piece.start < 128 * 1024, '續播分段過大');
-          check(piece.start == next, '續播分段重複或有缺漏');
-          next = piece.end + 1;
-        }
-        check(next == last + 1, '續播首段超出下載範圍');
+        final pieces = origin.requests.where(
+          (r) => r.path == videoPath && r.start >= 200000 && r.start <= last,
+        );
+        check(
+          pieces.length == 1 &&
+              pieces.single.node == nativeHost &&
+              pieces.single.start == 200000 &&
+              pieces.single.end == last,
+          '續播首段應沿用索引線路依序交付，避免慢分段阻塞',
+        );
       }
       final reads = origin.requests
           .where((r) => r.path == videoPath && r.start < 65536)
@@ -438,14 +444,29 @@ Future<void> verify(Origin origin, HttpClient client) async {
   }
   for (final indexedSeek in [true, false]) {
     final bytes = ByteData.sublistView(origin.media[videoPath]!);
-    if (indexedSeek) bytes.setUint32(44, 4 * 1024 * 1024);
+    if (indexedSeek) bytes.setUint32(44, 8 * 1024 * 1024);
     final jump = (await open(BtrConfig(enabled: true), native: true))!;
     try {
       await request(client, jump.video, method: 'HEAD');
-      jump.playback(bufferedSeconds: 12, playing: true, buffering: false);
+      jump.playback(
+        bufferedSeconds: indexedSeek ? 0 : 12,
+        playing: true,
+        buffering: false,
+      );
       jump.seek();
       final target = indexedSeek ? 200000 : 1024 * 1024 + 37;
-      final result = await request(client, jump.video, range: 'bytes=$target-');
+      // A stalled tail must not hold the first playable window past 6 MiB.
+      if (indexedSeek) origin.holdTail = Completer<void>();
+      final pending = request(
+        client,
+        jump.video,
+        range: 'bytes=$target-',
+        receivedPrefix: origin.holdTail,
+      );
+      if (indexedSeek) {
+        await origin.holdTail!.future.timeout(const Duration(seconds: 2));
+      }
+      final result = await pending;
       expectBytes(result, origin.media[videoPath]!, target, size - 1, '跳轉分段交付');
       final reads = origin.requests.where((r) => r.start >= target).toList()
         ..sort((a, b) => a.start.compareTo(b.start));
@@ -457,6 +478,8 @@ Future<void> verify(Origin origin, HttpClient client) async {
       check(next == size, '未完整交付跳轉後的資料');
       print('PASS 跳轉資料完整且沒有重複下載 (indexed=$indexedSeek)');
     } finally {
+      if (origin.holdTail?.isCompleted == false) origin.holdTail!.complete();
+      origin.holdTail = null;
       bytes.setUint32(44, 1000000);
       jump.close();
       origin.requests.clear();

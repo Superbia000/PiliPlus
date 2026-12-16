@@ -62,6 +62,7 @@ class BtrSession {
 
   final HttpServer _server;
   final _Pool _pool;
+  bool get preferD3d11 => _pool.config.preferD3d11;
   final _Track _video;
   final _Track? _audio;
   late final String video;
@@ -109,29 +110,19 @@ class BtrSession {
       }
 
       final end = min(total - 1, start + (track.audio ? 128 : 512) * _kib - 1);
-      // On the standard signed route, overlap the tail with the first read.
-      // Keep the same total budget and reuse each range in the player.
-      final split =
-          !track.audio &&
-          start == track.resumeOffset &&
-          _pool.config.connections == 0 &&
-          _pool.limit >= 8 &&
-          track.probeHost == track.nativeRoute(_pool.config.hosts)?.host &&
-          track.probeHost != null;
-      final step = split ? 128 * _kib : end - start + 1;
+      // Stream one ordered response on the connection used for the index.
+      // Independent tail requests can finish before the second slice and
+      // leave the decoder blocked despite having most of the data locally.
       if (!track.audio &&
           start == track.resumeOffset &&
           end - start + 1 > _prefixSize) {
         track.resumeSlices = List.generate(
-          (min(step, end - start + 1) - 1) ~/ _prefixSize,
+          (end - start) ~/ _prefixSize,
           (_) => Completer<Uint8List>(),
         );
       }
       try {
-        await Future.wait([
-          for (var from = start; from <= end; from += step)
-            fill(from, min(end, from + step - 1)),
-        ]);
+        await fill(start, end);
       } finally {
         track.resumeSlices = null;
       }
@@ -408,8 +399,20 @@ class BtrSession {
         // Only replenish the first burst within the requested index entry.
         final burst =
             seekingVideo && _playing && _pool.limit >= 12 && next < seekEnd;
+        // Don't drain the queue at the 6 MiB boundary and then wait for
+        // a whole 2 MiB block. Deliver each completed window in order.
+        final rolling =
+            landing &&
+            !track.audio &&
+            seekEnd > start &&
+            next >= seekEnd &&
+            _playing &&
+            _buffered < 3 &&
+            _pool.limit >= 8;
         final depth = burst
             ? 5
+            : rolling
+            ? 4
             : (first && !landing) ||
                   seekingVideo ||
                   resuming ||
@@ -424,8 +427,10 @@ class BtrSession {
           if (burst && next >= seekEnd) break;
           final window = track.audio
               ? 128 * _kib
-              : seekingVideo
-              ? (next == start ? 256 * _kib : 512 * _kib)
+              : seekingVideo || rolling
+              ? (next == start
+                    ? (burst ? _prefixSize : 256 * _kib)
+                    : 512 * _kib)
               : resuming
               ? 512 * _kib
               : first || opening

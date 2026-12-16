@@ -1098,6 +1098,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         : {
             ...extras,
             'network-timeout': '40',
+            if (Platform.isWindows &&
+                btr!.preferD3d11 &&
+                hwdec != null &&
+                hwdec != 'no' &&
+                !onlyPlayAudio.value &&
+                (width ?? 0) >= 7680 &&
+                (height ?? 0) >= 4320)
+              'hwdec': 'd3d11va-copy',
             // BTR already has queued ranges outside mpv's own buffer.
             // Keep explicit user settings and direct playback unchanged.
             if (Platform.isWindows &&
