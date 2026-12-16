@@ -1094,12 +1094,31 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     // Local range reads can include a size probe and a 25 s repair window.
     // Keep this option scoped to this media, never to live or direct playback.
     final is8k = (width ?? 0) >= 7680 && (height ?? 0) >= 4320;
+    final fit8k =
+        Platform.isWindows &&
+        is8k &&
+        !onlyPlayAudio.value &&
+        btr?.fit8k == true;
+    if (Platform.isWindows) {
+      // Decode the full stream but avoid an oversized intermediate texture.
+      // Clear a previous override when the same player opens another source.
+      final size = ui.PlatformDispatcher.instance.implicitView?.display.size;
+      final scale = fit8k && size != null && !size.isEmpty
+          ? max(size.width / width!, size.height / height!)
+          : 1.0;
+      await _videoController?.setSize(
+        width: scale < 1 ? (width! * scale).round() : null,
+        height: scale < 1 ? (height! * scale).round() : null,
+      );
+    }
     final options = btr == null
         ? extras
         : {
             ...extras,
             'network-timeout': '40',
-            if (Platform.isWindows &&
+            if (fit8k)
+              'hwdec': 'no'
+            else if (Platform.isWindows &&
                 btr!.preferD3d11 &&
                 hwdec != null &&
                 hwdec != 'no' &&
@@ -1146,6 +1165,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           } else {
             btr = null;
             session.close();
+            if (fit8k) await _videoController?.setSize();
             SmartDialog.showToast('重连失败，正在切回原播放来源');
           }
           await current.open(

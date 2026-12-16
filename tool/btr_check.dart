@@ -222,6 +222,13 @@ void expectBytes(
 
 Future<void> verify(Origin origin, HttpClient client) async {
   check(
+    !BtrConfig.fromJson(const {}).fit8k &&
+        BtrConfig.fromJson(const BtrConfig(fit8k: true).toJson()).fit8k &&
+        !BtrConfig.fromJson(const {'fit8k': true, 'preferD3d11': true})
+            .preferD3d11,
+    '螢幕適配須明確啟用，且不可同時強制硬體解碼',
+  );
+  check(
     !BtrConfig.fromJson(const {}).preferD3d11 &&
         BtrConfig.fromJson(const BtrConfig(preferD3d11: true).toJson())
             .preferD3d11,

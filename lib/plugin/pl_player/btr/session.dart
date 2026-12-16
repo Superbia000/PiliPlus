@@ -63,6 +63,7 @@ class BtrSession {
   final HttpServer _server;
   final _Pool _pool;
   bool get preferD3d11 => _pool.config.preferD3d11;
+  bool get fit8k => _pool.config.fit8k;
   final _Track _video;
   final _Track? _audio;
   late final String video;

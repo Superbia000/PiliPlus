@@ -39,6 +39,7 @@ class _BtrSettingsDialogState extends State<_BtrSettingsDialog> {
   late var _enabled = _original.enabled;
   late var _audio = _original.audio;
   late var _preferD3d11 = _original.preferD3d11;
+  late var _fit8k = _original.fit8k;
   late var _count = _original.connections;
   late var _hosts = _original.hosts.toList();
   late var _wide = _original.wide;
@@ -59,6 +60,7 @@ class _BtrSettingsDialogState extends State<_BtrSettingsDialog> {
       _enabled != _original.enabled ||
       _audio != _original.audio ||
       _preferD3d11 != _original.preferD3d11 ||
+      _fit8k != _original.fit8k ||
       _count != _original.connections ||
       _wide != _original.wide ||
       !listEquals(_hosts, _original.hosts);
@@ -156,6 +158,7 @@ class _BtrSettingsDialogState extends State<_BtrSettingsDialog> {
           wide: _canUseWide && _wide,
           audio: _audio,
           preferD3d11: _preferD3d11,
+          fit8k: _fit8k,
         ),
       );
       if (mounted) Navigator.of(context).pop(true);
@@ -195,14 +198,28 @@ class _BtrSettingsDialogState extends State<_BtrSettingsDialog> {
               value: _audio,
               onChanged: (value) => setState(() => _audio = value),
             ),
-            if (defaultTargetPlatform == TargetPlatform.windows)
+            if (defaultTargetPlatform == TargetPlatform.windows) ...[
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('8K 软件解码并适配屏幕'),
+                subtitle: const Text('仍接收完整 8K 视频，按屏幕大小绘制。可能提高 CPU 占用，卡顿时请关闭。'),
+                value: _fit8k,
+                onChanged: (value) => setState(() {
+                  _fit8k = value;
+                  if (value) _preferD3d11 = false;
+                }),
+              ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('8K 优先使用 D3D11 硬件解码'),
                 subtitle: const Text('仅用于 BTR 视频，需开启硬件解码。关闭后沿用播放器设置。'),
                 value: _preferD3d11,
-                onChanged: (value) => setState(() => _preferD3d11 = value),
+                onChanged: (value) => setState(() {
+                  _preferD3d11 = value;
+                  if (value) _fit8k = false;
+                }),
               ),
+            ],
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
@@ -343,6 +360,7 @@ class _BtrSettingsDialogState extends State<_BtrSettingsDialog> {
                   _enabled = defaults.enabled;
                   _audio = defaults.audio;
                   _preferD3d11 = defaults.preferD3d11;
+                  _fit8k = defaults.fit8k;
                   _count = defaults.connections;
                   _hosts = defaults.hosts.toList();
                   _wide = defaults.wide;
