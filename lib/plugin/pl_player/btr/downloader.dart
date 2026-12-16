@@ -25,7 +25,7 @@ class _Track {
   int headerLength = _prefixSize;
   final headers = <_Job>{};
   int? resumeOffset;
-  Completer<Uint8List>? firstSlice;
+  List<Completer<Uint8List>>? resumeSlices;
   int segmentBytes = 0;
 
   // Only a complete, flat MP4 segment index can predict a resume range.
@@ -431,12 +431,19 @@ class _Pool {
           progress(count);
           // Only publish a complete slice after validating the 206 range.
           // Later bytes go into a disjoint part of the same buffer.
-          final first = track.firstSlice;
-          if (first != null &&
-              !first.isCompleted &&
-              start == track.resumeOffset &&
-              count >= _prefixSize) {
-            first.complete(Uint8List.sublistView(bytes, 0, _prefixSize));
+          final slices = track.resumeSlices;
+          if (slices != null && start == track.resumeOffset) {
+            for (
+              var i = (count - chunk.length) ~/ _prefixSize;
+              i < count ~/ _prefixSize && i < slices.length;
+              i++
+            ) {
+              if (!slices[i].isCompleted) {
+                slices[i].complete(
+                  Uint8List.sublistView(bytes, 0, (i + 1) * _prefixSize),
+                );
+              }
+            }
           }
         }
       } on IOException {
@@ -528,7 +535,7 @@ class _Pool {
       for (final url in urls.skip(1)) {
         unawaited(run(url, true));
       }
-    } else if (urls.length > 1) {
+    } else if (urls.length > 1 && (!native || probe)) {
       final delay = _pieceMs == 0
           ? 900
           : (_pieceMs * 1.5).round().clamp(250, 900);
@@ -538,8 +545,6 @@ class _Pool {
         Duration(
           milliseconds: probe
               ? min(350, delay)
-              : native
-              ? 1200
               : landing
               ? min(325, delay)
               : delay,

@@ -128,10 +128,12 @@ class Origin {
       response.contentLength = end - start + 1;
       final gate = holdResume;
       if (path == videoPath && start == 200000 && gate != null) {
-        response.add(Uint8List.sublistView(contents, start, start + 65536));
+        // Hold the rest of the 512 KiB request until the player has read
+        // across the first two 64 KiB slices on the same connection.
+        response.add(Uint8List.sublistView(contents, start, start + 131072));
         await response.flush();
         await gate.future.timeout(const Duration(seconds: 3));
-        response.add(Uint8List.sublistView(contents, start + 65536, end + 1));
+        response.add(Uint8List.sublistView(contents, start + 131072, end + 1));
       } else {
         response.add(
           wrongRange
@@ -298,16 +300,17 @@ Future<void> verify(Origin origin, HttpClient client) async {
       final url = path == videoPath ? indexed.video : indexed.audio!;
       await request(client, url, method: 'HEAD');
       final start = path == videoPath ? 200000 : 132615;
+      final last = path == videoPath ? 320000 : 240000;
       final result = await request(
         client,
         url,
-        range: 'bytes=$start-240000',
+        range: 'bytes=$start-$last',
       ).timeout(const Duration(seconds: 2));
       if (path == videoPath) {
         origin.holdResume!.complete();
         origin.holdResume = null;
       }
-      expectBytes(result, origin.media[path]!, start, 240000, '索引續播');
+      expectBytes(result, origin.media[path]!, start, last, '索引續播');
       final offset = path == videoPath ? 200000 : 118080;
       final end = offset + (path == videoPath ? 512 : 128) * 1024 - 1;
       final first = origin.requests.where(
@@ -379,16 +382,41 @@ Future<void> verify(Origin origin, HttpClient client) async {
         ..setUint32(0, 40000)
         ..setUint32(24, 60000);
     }
-    final route = (await open(config, native: true))!;
+    final route = (await open(
+      large ? const BtrConfig(enabled: true) : config,
+      native: true,
+    ))!;
     try {
       route.prepare(audioOnly: false, position: const Duration(seconds: 5));
       await request(client, route.video, method: 'HEAD');
+      final last = large ? 200000 + 512 * 1024 - 1 : 240000;
       final resumed = await request(
         client,
         route.video,
-        range: 'bytes=200000-240000',
+        range: 'bytes=200000-$last',
       );
-      expectBytes(resumed, origin.media[videoPath]!, 200000, 240000, '索引定位');
+      expectBytes(resumed, origin.media[videoPath]!, 200000, last, '索引定位');
+      if (large) {
+        final pieces =
+            origin.requests
+                .where(
+                  (r) =>
+                      r.path == videoPath &&
+                      r.start >= 200000 &&
+                      r.start <= last,
+                )
+                .toList()
+              ..sort((a, b) => a.start.compareTo(b.start));
+        // The pool may further divide a block between proven routes.
+        check(pieces.length >= 4, '自動續播沒有拆分首段');
+        var next = 200000;
+        for (final piece in pieces) {
+          check(piece.end - piece.start < 128 * 1024, '續播分段過大');
+          check(piece.start == next, '續播分段重複或有缺漏');
+          next = piece.end + 1;
+        }
+        check(next == last + 1, '續播首段超出下載範圍');
+      }
       final reads = origin.requests
           .where((r) => r.path == videoPath && r.start < 65536)
           .toList();

@@ -109,15 +109,31 @@ class BtrSession {
       }
 
       final end = min(total - 1, start + (track.audio ? 128 : 512) * _kib - 1);
+      // On the standard signed route, overlap the tail with the first read.
+      // Keep the same total budget and reuse each range in the player.
+      final split =
+          !track.audio &&
+          start == track.resumeOffset &&
+          _pool.config.connections == 0 &&
+          _pool.limit >= 8 &&
+          track.probeHost == track.nativeRoute(_pool.config.hosts)?.host &&
+          track.probeHost != null;
+      final step = split ? 128 * _kib : end - start + 1;
       if (!track.audio &&
           start == track.resumeOffset &&
           end - start + 1 > _prefixSize) {
-        track.firstSlice = Completer<Uint8List>();
+        track.resumeSlices = List.generate(
+          (min(step, end - start + 1) - 1) ~/ _prefixSize,
+          (_) => Completer<Uint8List>(),
+        );
       }
       try {
-        await fill(start, end);
+        await Future.wait([
+          for (var from = start; from <= end; from += step)
+            fill(from, min(end, from + step - 1)),
+        ]);
       } finally {
-        track.firstSlice = null;
+        track.resumeSlices = null;
       }
       // Keep the first block immediately available. Only extend a large
       // keyframe group while the player has not yet started reading.
@@ -235,15 +251,16 @@ class BtrSession {
 
     job.cancel.add(release);
     try {
-      // A player can start decoding the first 64 KiB while the same
-      // request continues. The full transfer still owns retries and caching.
-      final first = track.firstSlice;
+      // Release each complete 64 KiB prefix while the same request continues.
+      // Retries and caching still belong to the full transfer.
+      final slices = track.resumeSlices;
+      final slice = (end - key.$2) ~/ _prefixSize;
       final data =
-          first != null &&
+          slices != null &&
               overlap != null &&
               key.$2 == track.resumeOffset &&
-              end < key.$2 + _prefixSize
-          ? await Future.any([first.future, transfer.bytes])
+              slice < slices.length
+          ? await Future.any([slices[slice].future, transfer.bytes])
           : await transfer.bytes;
       job.check();
       if (overlap == null) return data;
@@ -340,7 +357,7 @@ class BtrSession {
       // Only a valid replacement stream may retire it, never HEAD or 416.
       final landing = track.seeking && start >= _prefixSize && end == size - 1;
       final seekEnd = landing && !track.audio
-          ? start + min(6 * _mib, track.seekBytes(start))
+          ? start + min<int>(6 * _mib, track.seekBytes(start))
           : start;
       if (!head) {
         if (track.seeking) {
@@ -389,11 +406,9 @@ class BtrSession {
             track.segmentBytes <= 512 * _kib &&
             cursor < start + _mib;
         // Only replenish the first burst within the requested index entry.
-        final depth =
-            seekingVideo &&
-                _playing &&
-                _pool.limit >= 12 &&
-                (first || next < seekEnd)
+        final burst =
+            seekingVideo && _playing && _pool.limit >= 12 && next < seekEnd;
+        final depth = burst
             ? 5
             : (first && !landing) ||
                   seekingVideo ||
@@ -406,7 +421,7 @@ class BtrSession {
             ? 1
             : 2;
         while (!head && pending.length < depth && next <= end) {
-          if (!first && depth == 5 && next >= seekEnd) break;
+          if (burst && next >= seekEnd) break;
           final window = track.audio
               ? 128 * _kib
               : seekingVideo
@@ -419,8 +434,16 @@ class BtrSession {
               ? 512 * _kib
               : _window;
           var last = min(end, next + window - 1);
-          if (track.firstSlice != null && next == track.resumeOffset) {
-            last = min(last, next + _prefixSize - 1);
+          if (burst) last = min(last, seekEnd - 1);
+          final offset = track.resumeOffset;
+          if (track.resumeSlices != null &&
+              offset != null &&
+              next >= offset &&
+              next < offset + track.resumeSlices!.length * _prefixSize) {
+            last = min(
+              last,
+              next + _prefixSize - 1 - (next - offset) % _prefixSize,
+            );
           }
           for (final key in _cache.keys.followedBy(_loading.keys)) {
             if (key.$1 != track.audio || key.$3 < next) continue;
