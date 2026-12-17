@@ -33,9 +33,9 @@ abstract class BtrSession {
   Future<Map<String, int>> compare();
   void close();
 
-  // Called only after the viewer opens a new video. A previous successful
-  // audio/video pair can overlap its two TLS handshakes with metadata.
-  static void connect(BtrConfig config) {
+  // Called only on opening a video. The first Windows 8K request can
+  // overlap TLS with metadata. Reuse requires matching signed media URLs.
+  static void connect(BtrConfig config, {bool prefer8k = false}) {
     if (!config.enabled ||
         !config.independent ||
         !config.audio ||
@@ -45,7 +45,7 @@ abstract class BtrSession {
         !config.hosts.every(defaultHosts.contains)) {
       return;
     }
-    _WorkerSession.connect();
+    _WorkerSession.connect(prefer8k && config.fit8k && Platform.isWindows);
   }
 
   static Future<BtrSession?> open({
@@ -111,16 +111,18 @@ class _WorkerSession extends BtrSession {
   Completer<Map<String, int>>? _comparison;
 
   static final _recent = Stopwatch();
+  static bool _tried = false;
   static ReceivePort? _waiting;
 
-  static void connect() {
-    if (!_recent.isRunning ||
+  static void connect(bool allowFirst) {
+    if ((!_recent.isRunning && (!allowFirst || _tried)) ||
         _recent.elapsed.inMinutes >= 5 ||
         _waiting != null ||
         HttpClient.findProxyFromEnvironment(Uri.https(_nativeHost)) !=
             'DIRECT') {
       return;
     }
+    _tried = true;
     final events = _waiting = ReceivePort();
     Isolate.spawn(
       _connect,
@@ -544,7 +546,7 @@ class _LocalSession extends BtrSession {
     int end,
     _Job job,
     bool startup, {
-    Completer<Uint8List>? prefix,
+    _SeekWindow? prefix,
   }) async {
     // mpv reopens overlapping, open-ended ranges while probing the index.
     // A new offset can reuse a subrange of any verified window on this track.
@@ -561,7 +563,7 @@ class _LocalSession extends BtrSession {
     final key = overlap ?? (track.audio, start, end);
     final transfer = _loading.putIfAbsent(key, () {
       final fresh = _Transfer();
-      if (prefix != null) fresh.prefix = (start, prefix);
+      fresh.prefix = prefix;
       fresh.bytes = _download(track, start, end, fresh, startup);
       return fresh;
     });
@@ -687,6 +689,13 @@ class _LocalSession extends BtrSession {
       final burstDepth = _pool._steer && seekEnd > start
           ? _pool._burstDepth
           : 8;
+      // With several ready sockets, begin the first full range immediately.
+      // Its reader can still deliver a prefix while the range is in flight.
+      final warmHead =
+          fit8k &&
+          _pool._steer &&
+          seekEnd - start > _mib &&
+          (_pool.nodes[track.probeHost]?.warm(_pool.now) ?? 0) >= 3;
       var compact =
           _pool._steer &&
           !landing &&
@@ -712,19 +721,14 @@ class _LocalSession extends BtrSession {
       var cursor = start;
       var first = true;
       var next = start;
-      final pending = Queue<(Future<Uint8List>, Completer<Uint8List>?)>();
+      final pending = Queue<(Future<Uint8List>, _SeekWindow?)>();
       // Keep the tail in its queue slot. Delivering a verified prefix
       // must not increase the number of outstanding ranges.
       Future<Uint8List> takeWindow() async {
-        final (read, prefix) = pending.removeFirst();
-        if (prefix == null) return read;
-        final data = await Future.any([read, prefix.future]);
-        if (data.length == _seekPrefix) {
-          final tail = read.then(
-            (full) => Uint8List.sublistView(full, _seekPrefix),
-          );
-          tail.ignore();
-          pending.addFirst((tail, null));
+        final (read, prefix) = pending.first;
+        final data = prefix == null ? await read : await prefix.take(read);
+        if (prefix == null || prefix.sent == prefix.length) {
+          pending.removeFirst();
         }
         return data;
       }
@@ -780,6 +784,18 @@ class _LocalSession extends BtrSession {
             start == track.resumeOffset &&
             track.segmentBytes <= 512 * _kib &&
             (cursor < start + _mib || compact);
+        // Keep the decoder's first 512 KiB on its original socket. Divide
+        // only the next requested block, so a later seek can reuse these
+        // connections without a probe or extending the requested range.
+        final splitResume =
+            compact &&
+            fit8k &&
+            track.probeHost == _nativeHost &&
+            _pool.now >= _pool.restrictedUntil &&
+            _pool.limit >= 12 &&
+            cursor == start + 512 * _kib &&
+            next == cursor &&
+            end >= start + _mib - 1;
         // Only replenish the first burst within the requested index entry.
         final burst =
             seekingVideo && _playing && _pool.limit >= 12 && next < seekEnd;
@@ -793,10 +809,17 @@ class _LocalSession extends BtrSession {
             _playing &&
             _buffered < 3 &&
             _pool.limit >= 8;
+        // After the landing burst, keep one or two windows if playback
+        // is already ahead. Use all four again on an empty buffer.
+        final refill = _pool._steer && !_buffering && _buffered > 0
+            ? 3 - _buffered
+            : 4;
         final depth = burst
             ? (_pool._adaptive && _pool.limit >= 16 ? burstDepth : 5)
-            : rolling
+            : splitResume
             ? 4
+            : rolling
+            ? refill
             : (first && !landing) ||
                   seekingVideo ||
                   resuming ||
@@ -808,12 +831,11 @@ class _LocalSession extends BtrSession {
                   !_playing
             ? 1
             : 2;
-        while (!head && pending.length < depth && next <= end) {
-          if (burst && next >= seekEnd) break;
-          final window = track.audio
+        void queueWindow() {
+          final window = track.audio || splitResume
               ? 128 * _kib
               : seekingVideo || rolling
-              ? (next == start
+              ? (next == start && !(warmHead && burst)
                     ? (burst ? _prefixSize : 256 * _kib)
                     : 512 * _kib)
               : compact && next >= start + _mib
@@ -833,8 +855,10 @@ class _LocalSession extends BtrSession {
             last = min(last, seekEnd - 1);
             // Some CDNs cut a response at a MiB boundary. Align the
             // following ranges without extending either end of the seek.
-            if (_pool.independent && _pool._adaptive && next != start) {
-              last = min(last, next + _mib - next % _mib - 1);
+            final boundary = _mib - next % _mib;
+            if (_pool._steer &&
+                (next != start || (warmHead && boundary >= _prefixSize))) {
+              last = min(last, next + boundary - 1);
             }
           }
           final offset = track.resumeOffset;
@@ -854,15 +878,39 @@ class _LocalSession extends BtrSession {
           final prefix =
               _pool._steer &&
                   (burst || rolling) &&
-                  last - next + 1 > _seekPrefix
-              ? Completer<Uint8List>()
+                  last - next + 1 > _prefixSize
+              ? _SeekWindow(next, last - next + 1)
               : null;
           final read = _read(track, next, last, job, first, prefix: prefix);
-          // A seek or an earlier failure can abandon this queued Future.
-          // Awaiting it below still propagates errors for the active reader.
-          read.ignore();
           pending.add((read, prefix));
           next = last + 1;
+          if (burst && _pool._steer) {
+            // A later range can finish while the player waits for the head.
+            // Reuse that slot within the same index entry. Keep at most two
+            // extra completed windows and never race the missing range.
+            read.then<void>((_) {
+              if (pending.length >= depth &&
+                  pending.length < depth + 2 &&
+                  pending.first.$1 != read &&
+                  next < seekEnd &&
+                  _playing &&
+                  !track.seeking &&
+                  !job.stopped &&
+                  !_closed &&
+                  _pool.limit >= 12) {
+                queueWindow();
+              }
+            }).ignore();
+          } else {
+            // The active reader awaits the original future. A seek can
+            // abandon it before it reaches the front of the queue.
+            read.ignore();
+          }
+        }
+
+        while (!head && pending.length < depth && next <= end) {
+          if (burst && next >= seekEnd) break;
+          queueWindow();
         }
         final bytes = head ? null : await takeWindow();
         job.check();

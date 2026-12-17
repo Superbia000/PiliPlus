@@ -5,7 +5,6 @@ const _kib = 1024;
 const _mib = 1024 * _kib;
 const _window = 2 * _mib;
 const _prefixSize = 64 * _kib;
-const _seekPrefix = 128 * _kib;
 const _nativeHost = 'upos-hz-mirrorakam.akamaized.net';
 
 bool _media(Uri url) =>
@@ -160,10 +159,47 @@ class _Track {
   }
 }
 
+// Only the reader at the front of the queue needs partial results. A slow
+// reader can consume all the newly arrived bytes with a single flush.
+class _SeekWindow {
+  _SeekWindow(this.start, this.length);
+
+  final int start;
+  final int length;
+  int sent = 0;
+  Uint8List? ready;
+  Completer<Uint8List>? waiting;
+
+  void advance(Uint8List bytes, int count) {
+    if (count == length) {
+      // A queued reader can take the finished range in a single write.
+      ready = null;
+      return;
+    }
+    if (count - (ready?.length ?? sent) < _prefixSize) return;
+    ready = Uint8List.sublistView(bytes, 0, count);
+    waiting?.complete(ready);
+    waiting = null;
+  }
+
+  Future<Uint8List> take(Future<Uint8List> full) async {
+    final data =
+        ready ??
+        await Future.any<Uint8List>([
+          full,
+          (waiting = Completer<Uint8List>()).future,
+        ]);
+    ready = null;
+    final from = sent;
+    sent = data.length;
+    return Uint8List.sublistView(data, from);
+  }
+}
+
 // A player request can outlive a seek or a disconnected socket.
 class _Job {
   bool stopped = false;
-  (int, Completer<Uint8List>)? prefix;
+  _SeekWindow? prefix;
   final Set<void Function()> cancel = {};
 
   void check() {
@@ -201,6 +237,7 @@ class _Node {
   double videoRate = 0;
   double speed = 0;
   int firstByteMs = 0;
+  int connectMs = 0;
   int deliveredAt = -1;
   int inFlight = 0;
   int last = 0;
@@ -372,7 +409,11 @@ class _Pool {
         final rate = n.videoAt >= 0 && t - n.videoAt < 15000
             ? n.videoRate
             : n.speed;
-        final cost = n.warm(t) > 0 ? 1 : 3 + n.inFlight;
+        // A single early sample on a spare mirror can be stale by the
+        // next seek. Prefer fresh delivery for the front of the burst.
+        final staleSample =
+            config.fit8k && n.bytes <= 256 * _kib && t - n.videoAt > 6000;
+        final cost = n.warm(t) > 0 && !staleSample ? 1 : 3 + n.inFlight;
         return rate / (cost * (1 + n.misses));
       }
       return n.speed / (1 + n.misses + n.inFlight);
@@ -400,7 +441,14 @@ class _Pool {
 
   // Retire one laggard at a time, only to an idle connection that completed
   // a useful video range during this wait. Audio and old seeks cannot vote.
-  bool _move(_Track track, _Node from, int since, int left, int got) {
+  bool _move(
+    _Track track,
+    _Node from,
+    int since,
+    int left,
+    int got, {
+    bool stalledTail = false,
+  }) {
     final t = now;
     if (since < _start || t - since < 450 || t - _lastMove < 350) return false;
     for (final u in _rank(track, true)) {
@@ -416,7 +464,7 @@ class _Pool {
           n.videoRate < _mib) {
         return false;
       }
-      if (got > 0) {
+      if (got > 0 && !stalledTail) {
         final projected = left * (t - since) / got;
         if (projected < 2 * (100 + left * 1000 / n.videoRate)) {
           return false;
@@ -469,7 +517,23 @@ class _Pool {
             job.check();
             if (watch && interval < remaining) {
               final left = length - count;
-              if (left >= 32 * _kib && _move(track, node, since, left, count)) {
+              // After a silent half-second the earlier throughput cannot
+              // predict when a missing tail will arrive. Only the blocked
+              // reader at the front can ask a proven peer for that tail.
+              final stalledTail =
+                  count > 0 &&
+                  left > 0 &&
+                  left <= _prefixSize &&
+                  job.prefix?.waiting != null;
+              if ((stalledTail || left >= 32 * _kib) &&
+                  _move(
+                    track,
+                    node,
+                    since,
+                    left,
+                    count,
+                    stalledTail: stalledTail,
+                  )) {
                 throw TimeoutException('Faster media route available');
               }
               return waitForProgress(next, remaining - interval);
@@ -565,10 +629,8 @@ class _Pool {
           progress(count);
           // A retry starts at the missing offset and cannot replace the
           // original prefix. Never expose bytes beyond a validated range.
-          if (job.prefix case (final offset, final ready)
-              when offset == start && count >= _seekPrefix && count < length) {
-            ready.complete(Uint8List.sublistView(bytes, 0, _seekPrefix));
-            job.prefix = null;
+          if (job.prefix case final prefix? when prefix.start == start) {
+            prefix.advance(bytes, count);
           }
           if (watch &&
               length - count >= 128 * _kib &&
@@ -623,10 +685,14 @@ class _Pool {
             ..videoRate = rate;
         }
       }
+      // A first sample on a new socket includes the handshake. Count it
+      // again only when this request actually needs another connection.
+      final connectMs = since - begin;
       node
         ..last = now
         ..deliveredAt = now
-        ..firstByteMs = latency
+        ..connectMs = max(node.connectMs, connectMs)
+        ..firstByteMs = max(1, latency - connectMs)
         ..misses = 0
         ..bytes += count
         ..speed = node.speed == 0 ? rate : node.speed * .7 + rate * .3;
@@ -1020,7 +1086,7 @@ class _Pool {
           final node = nodes[u.host]!;
           // Other active requests don't queue this read if a socket is free.
           if (_steer && node.warm(now) > 0) return node.firstByteMs;
-          return node.firstByteMs * (1 + node.inFlight);
+          return node.connectMs + node.firstByteMs * (1 + node.inFlight);
         }
 
         if (warm.isNotEmpty) {

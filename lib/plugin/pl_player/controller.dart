@@ -12,6 +12,7 @@ import 'package:PiliPlus/http/video.dart';
 import 'package:PiliPlus/models/common/account_type.dart';
 import 'package:PiliPlus/models/common/audio_normalization.dart';
 import 'package:PiliPlus/models/common/super_resolution_type.dart';
+import 'package:PiliPlus/models/common/video/base_quality.dart';
 import 'package:PiliPlus/models/common/video/video_type.dart';
 import 'package:PiliPlus/models/user/danmaku_rule.dart';
 import 'package:PiliPlus/models/video/play/url.dart';
@@ -929,7 +930,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   // Start mpv while the play request is in flight. No URL is passed here.
   void preparePlaybackEngine() {
     final config = BtrPrefs.read();
-    if (!onlyPlayAudio.value) BtrSession.connect(config);
+    if (!onlyPlayAudio.value) {
+      BtrSession.connect(
+        config,
+        prefer8k: cacheVideoQa == VideoQuality.super8k.code,
+      );
+    }
     if (_playerCount == 0 ||
         _videoPlayerController != null ||
         _openingEngine != null ||
@@ -960,7 +966,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     );
   }
 
-  Future<Player> _initPlayer() async {
+  Future<Player> _initPlayer((int, int)? initialSize) async {
     assert(_videoPlayerController == null);
     final opening = _openingEngine;
     _openingEngine = null;
@@ -977,6 +983,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _videoController = await VideoController.create(
       player,
       configuration: VideoControllerConfiguration(
+        width: initialSize?.$1,
+        height: initialSize?.$2,
         enableHardwareAcceleration: hwdec != null,
         androidAttachSurfaceAfterVideoParameters: false,
         // A null decoder selects "auto" even on a software surface.
@@ -1011,6 +1019,17 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _heartDuration = 0;
     danmakuController?.clear();
 
+    final is8k = (width ?? 0) >= 7680 && (height ?? 0) >= 4320;
+    final canFit = Platform.isWindows && is8k && !onlyPlayAudio.value;
+    final size = canFit
+        ? ui.PlatformDispatcher.instance.implicitView?.display.size
+        : null;
+    final scale = size != null && !size.isEmpty
+        ? max(size.width / width!, size.height / height!)
+        : 1.0;
+    final output = scale < 1
+        ? ((width! * scale).round(), (height! * scale).round())
+        : null;
     var player = _videoPlayerController;
 
     if (player == null) {
@@ -1022,7 +1041,19 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           dataSource.videoUrls.isNotEmpty) {
         prepareBtr(dataSource, seekTo ?? Duration.zero);
       }
-      player = await _initPlayer();
+      // Avoid replacing the initial 1x1 texture on the first frame. At
+      // creation even the software renderer must fit its fixed 1080p buffer.
+      (int, int)? initialSize;
+      if (_standby != null &&
+          output != null &&
+          output.$1 <= 1920 &&
+          output.$2 <= 1080) {
+        final config = BtrPrefs.read();
+        if (config.enabled && config.independent && config.fit8k) {
+          initialSize = output;
+        }
+      }
+      player = await _initPlayer(initialSize);
       if (_playerCount == 0) {
         _removeListeners();
         player.dispose();
@@ -1096,35 +1127,37 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     video = mediaUrl(video, audioSource);
     // Local range reads can include a size probe and a 25 s repair window.
     // Keep this option scoped to this media, never to live or direct playback.
-    final is8k = (width ?? 0) >= 7680 && (height ?? 0) >= 4320;
-    final fit8k =
-        Platform.isWindows &&
-        is8k &&
-        !onlyPlayAudio.value &&
-        btr?.fit8k == true;
+    final fit8k = canFit && btr?.fit8k == true;
     if (Platform.isWindows) {
       // Decode the full stream but avoid an oversized intermediate texture.
       // Clear a previous override when the same player opens another source.
-      final size = ui.PlatformDispatcher.instance.implicitView?.display.size;
-      final scale = fit8k && size != null && !size.isEmpty
-          ? max(size.width / width!, size.height / height!)
-          : 1.0;
       await _videoController?.setSize(
-        width: scale < 1 ? (width! * scale).round() : null,
-        height: scale < 1 ? (height! * scale).round() : null,
+        width: fit8k ? output?.$1 : null,
+        height: fit8k ? output?.$2 : null,
       );
     }
-    final cacheSeconds = fit8k && btr?.independent == true
-        ? 3
+    final independent8k = fit8k && btr?.independent == true;
+    // Retain the two-second refill threshold. Limit only the surplus
+    // above it because the BTR worker also holds pending media ranges.
+    final cacheSeconds = independent8k
+        ? 2.5
         : is8k
         ? 4
         : 6;
-    final refillSeconds = cacheSeconds - (is8k ? 1 : 2);
+    final refillSeconds = independent8k ? 2 : cacheSeconds - (is8k ? 1 : 2);
     final options = btr == null
         ? extras
         : {
             ...extras,
             'network-timeout': '40',
+            // Keep a short decoded queue and give libmpv time to draw
+            // before presentation. Do not disable normal frame dropping.
+            if (independent8k) ...{
+              'vd-queue-enable': 'yes',
+              'vd-queue-max-samples': '3',
+              'vd-queue-max-bytes': '192MiB',
+              'video-timing-offset': '0.015',
+            },
             if (fit8k)
               'hwdec': 'no'
             else if (Platform.isWindows &&
